@@ -95,7 +95,8 @@ object VersionComparator {
 
 class AppUpdateManager(
     private val context: Context,
-    private val settingsRepository: AppSettingsRepository
+    private val settingsRepository: AppSettingsRepository,
+    private val notificationCenter: com.example.notifications.LibreSaveNotificationCenter? = null
 ) {
     private val apiClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -157,7 +158,6 @@ class AppUpdateManager(
         val settings = settingsRepository.getSettingsOnce()
         val now = System.currentTimeMillis()
         if (!manual && (now - settings.lastUpdateCheckMillis) < LAUNCH_CHECK_THROTTLE_MS) {
-            // Still restore cached available update state if newer than installed version
             val current = currentVersionName()
             if (settings.latestKnownVersion.isNotBlank() &&
                 VersionComparator.isNewer(settings.latestKnownVersion, current) &&
@@ -254,7 +254,11 @@ class AppUpdateManager(
                 _state.value = next
                 val isFirstTimeSeeingThisRelease = VersionComparator.normalize(prevKnown) != versionName
                 if (postNotificationIfNew && (isFirstTimeSeeingThisRelease || !manual)) {
-                    postUpdateNotification(info)
+                    if (notificationCenter != null) {
+                        notificationCenter.postUpdateAvailable(info)
+                    } else {
+                        postUpdateNotification(info)
+                    }
                 }
                 next
             } else {
@@ -291,6 +295,14 @@ class AppUpdateManager(
             downloadedBytes = 0L,
             totalBytes = release.apkSizeBytes
         )
+        com.example.notifications.DownloadForegroundService.updateProgress(
+            context = context,
+            taskId = com.example.notifications.DownloadForegroundService.TASK_APK_UPDATE,
+            title = "Downloading LibreSave ${release.tagName}",
+            detail = "Connecting to GitHub...",
+            progressPercent = 0,
+            indeterminate = true
+        )
 
         try {
             val req = Request.Builder()
@@ -308,6 +320,10 @@ class AppUpdateManager(
                 val total = body.contentLength().takeIf { it > 0L } ?: release.apkSizeBytes
                 var downloaded = 0L
                 var lastEmit = 0L
+                var lastNotif = 0L
+                var lastSpeedBytes = 0L
+                var lastSpeedMs = System.currentTimeMillis()
+                var speedBps = 0.0
 
                 body.byteStream().use { input ->
                     FileOutputStream(tmpFile).use { out ->
@@ -318,16 +334,38 @@ class AppUpdateManager(
                             out.write(buffer, 0, read)
                             downloaded += read
                             val now = System.currentTimeMillis()
+                            val speedDt = now - lastSpeedMs
+                            if (speedDt >= 600L) {
+                                speedBps = ((downloaded - lastSpeedBytes) * 1000.0) / speedDt.coerceAtLeast(1L)
+                                lastSpeedBytes = downloaded
+                                lastSpeedMs = now
+                            }
+                            val pct = if (total > 0L) {
+                                ((downloaded * 100L) / total).toInt().coerceIn(0, 99)
+                            } else 0
                             if (now - lastEmit >= 160L) {
                                 lastEmit = now
-                                val pct = if (total > 0L) {
-                                    ((downloaded * 100L) / total).toInt().coerceIn(0, 99)
-                                } else 0
                                 _state.value = AppUpdateState.Downloading(
                                     release = release,
                                     progressPercent = pct,
                                     downloadedBytes = downloaded,
                                     totalBytes = total
+                                )
+                            }
+                            if (now - lastNotif >= 450L) {
+                                lastNotif = now
+                                com.example.notifications.DownloadForegroundService.updateProgress(
+                                    context = context,
+                                    taskId = com.example.notifications.DownloadForegroundService.TASK_APK_UPDATE,
+                                    title = "Downloading LibreSave ${release.tagName}",
+                                    detail = com.example.notifications.DownloadForegroundService.formatProgressDetail(
+                                        downloadedBytes = downloaded,
+                                        totalBytes = total,
+                                        bytesPerSec = speedBps,
+                                        fallbackStage = "Downloading APK..."
+                                    ),
+                                    progressPercent = pct,
+                                    indeterminate = total <= 0L
                                 )
                             }
                         }
@@ -342,6 +380,10 @@ class AppUpdateManager(
                 tmpFile.delete()
             }
 
+            com.example.notifications.DownloadForegroundService.finishTask(
+                context,
+                com.example.notifications.DownloadForegroundService.TASK_APK_UPDATE
+            )
             triggerInstall(destFile, release)
             Result.success(destFile)
         } catch (e: CancellationException) {
@@ -352,15 +394,28 @@ class AppUpdateManager(
             tmpFile.delete()
             val msg = e.localizedMessage ?: "APK download failed."
             _state.value = AppUpdateState.Error(msg)
+            notificationCenter?.postDownloadResult(
+                title = "Update download failed",
+                message = msg,
+                isError = true
+            )
             Result.failure(e)
         } finally {
             activeDownloadCall = null
+            com.example.notifications.DownloadForegroundService.finishTask(
+                context,
+                com.example.notifications.DownloadForegroundService.TASK_APK_UPDATE
+            )
         }
     }
 
     fun cancelDownload() {
         activeDownloadCall?.cancel()
         activeDownloadCall = null
+        com.example.notifications.DownloadForegroundService.finishTask(
+            context,
+            com.example.notifications.DownloadForegroundService.TASK_APK_UPDATE
+        )
         val cur = _state.value
         if (cur is AppUpdateState.Downloading) {
             _state.value = AppUpdateState.UpdateAvailable(currentVersionName(), cur.release)
@@ -470,3 +525,4 @@ class AppUpdateManager(
         private const val LAUNCH_CHECK_THROTTLE_MS = 4L * 60L * 60L * 1000L // 4 hours
     }
 }
+

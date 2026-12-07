@@ -15,6 +15,7 @@ import com.example.data.model.LocalRuntimeType
 import com.example.data.model.MerchantRuleEntity
 import com.example.data.model.ModelDownloadStatus
 import com.example.data.model.RawAlertEntity
+import com.example.data.model.SubscriptionEntity
 import com.example.data.model.TransactionEntity
 import com.example.data.model.TxType
 
@@ -27,9 +28,10 @@ import com.example.data.model.TxType
         IgnoredAlertRuleEntity::class,
         RawAlertEntity::class,
         ChatMessageEntity::class,
-        LocalModelEntity::class
+        LocalModelEntity::class,
+        SubscriptionEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class LibreSaveDatabase : RoomDatabase() {
@@ -41,20 +43,23 @@ abstract class LibreSaveDatabase : RoomDatabase() {
     abstract fun rawAlertDao(): RawAlertDao
     abstract fun chatMessageDao(): ChatMessageDao
     abstract fun localModelDao(): LocalModelDao
+    abstract fun subscriptionDao(): SubscriptionDao
 
     companion object {
         @Volatile
         private var INSTANCE: LibreSaveDatabase? = null
 
-        const val MODEL_LFM3_ID = "lfm3_1_7b_uncensored_q4"
-        const val MODEL_K2_ID = "k2_horizon_0_9b_heretic_q4"
+        const val MODEL_QWEN3_ID = "qwen3_1_7b_uncensored_q4"
+        const val MODEL_LFM25_ID = "lfm2_5_1_2b_uncensored_q4"
 
-        // Legacy v1.0 preset IDs removed cleanly on upgrade
+        // Legacy incompatible preset IDs migrated cleanly on upgrade (user-imported custom GGUFs are untouched)
         val legacyLocalModelIds: Set<String> = setOf(
             "lfm3_1_7b_heretic_q4_mp",
             "k2_horizon_0_9b_abliterated_q4_mp",
             "lfm3_1_7b_heretic_q4_gguf",
-            "k2_horizon_0_9b_abliterated_q4_gguf"
+            "k2_horizon_0_9b_abliterated_q4_gguf",
+            "lfm3_1_7b_uncensored_q4",
+            "k2_horizon_0_9b_heretic_q4"
         )
 
         /**
@@ -94,6 +99,42 @@ abstract class LibreSaveDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Non-destructive migration from v2 -> v3 adding directionFilter/alwaysAsk on merchant_rules,
+         * undoSnapshotJson on chat_messages, and the subscriptions table.
+         */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE merchant_rules ADD COLUMN directionFilter TEXT")
+                db.execSQL("ALTER TABLE merchant_rules ADD COLUMN alwaysAsk INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN undoSnapshotJson TEXT")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS subscriptions (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        name TEXT NOT NULL,
+                        amountMinor INTEGER NOT NULL,
+                        billingCycle TEXT NOT NULL,
+                        customCycleDays INTEGER NOT NULL,
+                        isFreeTrial INTEGER NOT NULL,
+                        trialEndMillis INTEGER,
+                        nextBillingMillis INTEGER NOT NULL,
+                        remindDaysBefore INTEGER NOT NULL,
+                        status TEXT NOT NULL,
+                        categoryId TEXT NOT NULL,
+                        cancelUrl TEXT NOT NULL,
+                        notes TEXT NOT NULL,
+                        autoDetected INTEGER NOT NULL,
+                        lastNotifiedCycleMillis INTEGER NOT NULL,
+                        createdAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_subscriptions_status ON subscriptions(status)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_subscriptions_nextBillingMillis ON subscriptions(nextBillingMillis)")
+            }
+        }
+
         fun getInstance(context: Context): LibreSaveDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -101,7 +142,7 @@ abstract class LibreSaveDatabase : RoomDatabase() {
                     LibreSaveDatabase::class.java,
                     "libresave.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { INSTANCE = it }
@@ -141,27 +182,28 @@ abstract class LibreSaveDatabase : RoomDatabase() {
 
         val defaultLocalModels: List<LocalModelEntity> = listOf(
             LocalModelEntity(
-                id = MODEL_LFM3_ID,
-                displayName = "LFM3-1.7B",
+                id = MODEL_QWEN3_ID,
+                displayName = "Qwen3-1.7B",
                 variantTag = "Uncensored",
                 quantization = "4-bit Q4_K_M · ~1.1 GB",
                 runtimeType = LocalRuntimeType.NATIVE_GGUF,
-                modelIdentifier = "AtomicChat/LFM3-1.7B-Uncensored-GGUF",
+                modelIdentifier = "mradermacher/Huihui-Qwen3-1.7B-abliterated-v2-GGUF",
                 downloadUrl = "",
                 status = ModelDownloadStatus.NOT_DOWNLOADED,
-                notes = "Stronger reasoning & finance chat"
+                notes = "Verified qwen3 GGUF · best reasoning & finance chat"
             ),
             LocalModelEntity(
-                id = MODEL_K2_ID,
-                displayName = "K2 Horizon 0.9B",
-                variantTag = "Heretic",
-                quantization = "4-bit Q4_K_M · ~600 MB",
+                id = MODEL_LFM25_ID,
+                displayName = "LFM2.5-1.2B",
+                variantTag = "Uncensored",
+                quantization = "4-bit Q4_K_M · ~730 MB",
                 runtimeType = LocalRuntimeType.NATIVE_GGUF,
-                modelIdentifier = "mradermacher/K2-Horizon-0.9B-heretic-i1-GGUF",
+                modelIdentifier = "zaakirio/LFM2.5-1.2B-Instruct-Uncensored-GGUF",
                 downloadUrl = "",
                 status = ModelDownloadStatus.NOT_DOWNLOADED,
-                notes = "Fastest speed & lowest battery use"
+                notes = "Verified lfm2 GGUF · fastest speed & lowest RAM"
             )
         )
     }
 }
+

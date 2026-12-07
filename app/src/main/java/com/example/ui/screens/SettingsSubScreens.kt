@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,7 +39,9 @@ import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -72,7 +75,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.CategoryEntity
 import com.example.data.model.ClassificationMemoryEntity
@@ -84,8 +90,12 @@ import com.example.data.prefs.AccentPalette
 import com.example.data.prefs.AppSettings
 import com.example.data.prefs.ThemeMode
 import com.example.data.sync.ServerBackupClient
+import com.example.ui.components.MarkdownText
 import com.example.ui.components.SectionCard
 import com.example.ui.components.incomeColor
+import com.example.ui.components.rememberShakeController
+import com.example.ui.components.rubberBandOverscroll
+import com.example.ui.components.shakeOnError
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.viewmodel.LibreSaveViewModel
 import com.example.updater.AppUpdateManager
@@ -93,6 +103,7 @@ import com.example.updater.AppUpdateState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -100,6 +111,18 @@ internal fun AppearanceSubScreen(
     settings: AppSettings,
     viewModel: LibreSaveViewModel
 ) {
+    val appScaleOptions = remember {
+        listOf(
+            0.85f to "85%",
+            0.92f to "92%",
+            1.0f to "100%",
+            1.12f to "112%",
+            1.25f to "125%",
+            1.35f to "135%"
+        )
+    }
+    val agentFontOptions = remember { listOf(14f, 15f, 16f, 18f, 20f, 22f) }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -150,7 +173,10 @@ internal fun AppearanceSubScreen(
                 SectionCard {
                     Text("Accent Palette", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(8.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.rubberBandOverscroll()
+                    ) {
                         items(AccentPalette.entries) { palette ->
                             FilterChip(
                                 selected = settings.accentPalette == palette,
@@ -160,6 +186,215 @@ internal fun AppearanceSubScreen(
                         }
                     }
                 }
+            }
+        }
+
+        item(key = "card_text_size") {
+            SectionCard {
+                Text("Text Size", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "App Text Size · multiplies with Android system font size",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(8.dp))
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.rubberBandOverscroll()
+                ) {
+                    items(appScaleOptions) { (scale, label) ->
+                        FilterChip(
+                            selected = abs(settings.appFontScale - scale) < 0.02f,
+                            onClick = { viewModel.setAppFontScale(scale) },
+                            label = { Text(label) },
+                            modifier = Modifier.testTag("font_scale_${(scale * 100).toInt()}")
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    text = "Agent Chat Text Size (${settings.agentFontSizeSp.toInt()}sp)",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                Spacer(Modifier.height(8.dp))
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.rubberBandOverscroll()
+                ) {
+                    items(agentFontOptions) { sizeSp ->
+                        FilterChip(
+                            selected = abs(settings.agentFontSizeSp - sizeSp) < 0.5f,
+                            onClick = { viewModel.setAgentFontSizeSp(sizeSp) },
+                            label = { Text("${sizeSp.toInt()}sp") },
+                            modifier = Modifier.testTag("agent_font_${sizeSp.toInt()}")
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    MarkdownText(
+                        markdown = "Your **Groceries** spend is `${settings.currencySymbol}42` today — *on track*.",
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = settings.agentFontSizeSp.sp,
+                            lineHeight = (settings.agentFontSizeSp * 1.45f).sp
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+        }
+
+        item(key = "card_agent_chat_meta") {
+            SectionCard {
+                Text("Agent Chat", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(6.dp))
+                SettingsToggleRow(
+                    title = "Show message timestamps",
+                    subtitle = "Display send time below chat bubbles",
+                    checked = settings.showMessageTimestamps,
+                    onCheckedChange = viewModel::setShowMessageTimestamps
+                )
+                SettingsToggleRow(
+                    title = "Show speed (tok/s)",
+                    subtitle = "Display generation throughput after replies",
+                    checked = settings.showTokenSpeed,
+                    onCheckedChange = viewModel::setShowTokenSpeed
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun NotificationsSubScreen(
+    settings: AppSettings,
+    viewModel: LibreSaveViewModel
+) {
+    val context = LocalContext.current
+    fun checkGranted(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            NotificationManagerCompat.from(context).areNotificationsEnabled()
+        }
+    }
+
+    var permissionGranted by remember { mutableStateOf(checkGranted()) }
+
+    LifecycleResumeEffect(Unit) {
+        permissionGranted = checkGranted()
+        onPauseOrDispose {}
+    }
+
+    val permLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        permissionGranted = granted || checkGranted()
+    }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 36.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (!permissionGranted) {
+            item(key = "notif_perm_banner") {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Filled.NotificationsActive,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Notifications are disabled",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                        Text(
+                            text = "Grant notification permission for live download progress, budget caps, trial reminders, and captured alerts.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                Button(
+                                    onClick = { permLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
+                                    modifier = Modifier.testTag("grant_notifications_btn")
+                                ) { Text("Grant Permission") }
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                    }
+                                    runCatching { context.startActivity(intent) }
+                                }
+                            ) { Text("System Settings") }
+                        }
+                    }
+                }
+            }
+        }
+
+        item(key = "notif_channels_card") {
+            SectionCard {
+                Text("Notification Channels", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(8.dp))
+                SettingsToggleRow(
+                    title = "Active Downloads",
+                    subtitle = "Silent progress bar for GGUF models and APK updates",
+                    checked = settings.notifyDownloads,
+                    onCheckedChange = viewModel::setNotifyDownloads
+                )
+                SettingsToggleRow(
+                    title = "Live Captured Transactions",
+                    subtitle = "Instant alert with 1-tap Not Expense action",
+                    checked = settings.notifyLiveTransactions,
+                    onCheckedChange = viewModel::setNotifyLiveTransactions
+                )
+                SettingsToggleRow(
+                    title = "Budget Caps & Subscriptions",
+                    subtitle = "80% / 100% monthly cap warnings and trial renewal reminders",
+                    checked = settings.notifyBudgetAndSubs,
+                    onCheckedChange = viewModel::setNotifyBudgetAndSubs
+                )
+                SettingsToggleRow(
+                    title = "App Updates",
+                    subtitle = "Alert when a new LibreSave release is published",
+                    checked = settings.notifyUpdates,
+                    onCheckedChange = viewModel::setNotifyUpdates
+                )
+                SettingsToggleRow(
+                    title = "Review Digest & Backup Alerts",
+                    subtitle = "Unreviewed transaction summaries and cloud backup errors",
+                    checked = settings.notifyReviewDigest,
+                    onCheckedChange = viewModel::setNotifyReviewDigest
+                )
             }
         }
     }
@@ -172,6 +407,8 @@ internal fun AccountBackupSubScreen(
 ) {
     val context = LocalContext.current
     var signIn16Input by remember { mutableStateOf("") }
+    var signInError by remember { mutableStateOf(false) }
+    val signInShake = rememberShakeController()
 
     val exportJsonLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
@@ -192,6 +429,45 @@ internal fun AccountBackupSubScreen(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 36.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (settings.lastBackupError.isNotBlank()) {
+            item(key = "backup_error_banner") {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Filled.ErrorOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Last auto-backup failed",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                        Text(
+                            text = settings.lastBackupError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        FilledTonalButton(
+                            onClick = viewModel::pushServerBackup,
+                            modifier = Modifier.testTag("retry_backup_btn")
+                        ) { Text("Retry Back Up") }
+                    }
+                }
+            }
+        }
+
         item {
             SectionCard {
                 Text("Cloud Account (Optional)", style = MaterialTheme.typography.titleMedium)
@@ -287,17 +563,34 @@ internal fun AccountBackupSubScreen(
                     Spacer(Modifier.height(14.dp))
                     OutlinedTextField(
                         value = signIn16Input,
-                        onValueChange = { raw -> signIn16Input = raw.filter { it.isDigit() }.take(16) },
+                        onValueChange = { raw ->
+                            signIn16Input = raw.filter { it.isDigit() }.take(16)
+                            signInError = false
+                        },
                         label = { Text("16-Digit Account Number") },
                         placeholder = { Text("1234567890123456") },
+                        isError = signInError,
+                        supportingText = if (signInError) {
+                            { Text("Enter all 16 digits (${signIn16Input.length}/16)") }
+                        } else null,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth().testTag("signin_16digit_input")
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .shakeOnError(signInShake)
+                            .testTag("signin_16digit_input")
                     )
                     Spacer(Modifier.height(8.dp))
                     FilledTonalButton(
-                        onClick = { viewModel.signIn16DigitAccount(signIn16Input) },
-                        enabled = signIn16Input.length == 16,
+                        onClick = {
+                            if (signIn16Input.length == 16) {
+                                signInError = false
+                                viewModel.signIn16DigitAccount(signIn16Input)
+                            } else {
+                                signInError = true
+                                signInShake.shake()
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth().testTag("signin_16digit_btn")
                     ) { Text("Sign In") }
                 }
@@ -352,6 +645,8 @@ internal fun BudgetCaptureSubScreen(
     var capInput by remember(settings.monthlyCapMinor) {
         mutableStateOf(String.format(Locale.US, "%.0f", settings.monthlyCapMinor / 100.0))
     }
+    var capError by remember { mutableStateOf(false) }
+    val capShake = rememberShakeController()
     var newCategoryName by remember { mutableStateOf("") }
     var newCategoryType by remember { mutableStateOf(TxType.EXPENSE) }
     var newMemoryText by remember { mutableStateOf("") }
@@ -378,17 +673,30 @@ internal fun BudgetCaptureSubScreen(
                 ) {
                     OutlinedTextField(
                         value = capInput,
-                        onValueChange = { if (it.matches(Regex("^\\d*\\.?\\d{0,2}$"))) capInput = it },
+                        onValueChange = {
+                            if (it.matches(Regex("^\\d*\\.?\\d{0,2}$"))) {
+                                capInput = it
+                                capError = false
+                            }
+                        },
                         label = { Text("Monthly Cap (${settings.currencySymbol})") },
+                        isError = capError,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         singleLine = true,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .weight(1f)
+                            .shakeOnError(capShake)
                     )
                     Button(
                         onClick = {
-                            capInput.toDoubleOrNull()?.takeIf { it > 0.0 }?.let {
-                                viewModel.setMonthlyCap(it)
+                            val parsed = capInput.toDoubleOrNull()?.takeIf { it > 0.0 }
+                            if (parsed != null) {
+                                capError = false
+                                viewModel.setMonthlyCap(parsed)
                                 Toast.makeText(context, "Monthly cap updated", Toast.LENGTH_SHORT).show()
+                            } else {
+                                capError = true
+                                capShake.shake()
                             }
                         }
                     ) { Text("Save") }
@@ -396,7 +704,10 @@ internal fun BudgetCaptureSubScreen(
                 Spacer(Modifier.height(12.dp))
                 Text("Currency", style = MaterialTheme.typography.labelLarge)
                 Spacer(Modifier.height(6.dp))
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.rubberBandOverscroll()
+                ) {
                     items(currencyPresets) { sym ->
                         FilterChip(
                             selected = settings.currencySymbol == sym,
@@ -616,8 +927,9 @@ internal fun BudgetCaptureSubScreen(
                 SectionCard {
                     Text("Learned Merchant Rules (${rules.size})", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(6.dp))
-                    rules.take(20).forEach { rule ->
+                    rules.take(25).forEach { rule ->
                         val typeBadge = rule.targetTxType?.let { " [$it]" }.orEmpty()
+                        val dirBadge = rule.directionFilter?.let { " · $it" }.orEmpty()
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -625,9 +937,34 @@ internal fun BudgetCaptureSubScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("${rule.displayMerchant} → ${rule.categoryId}$typeBadge", style = MaterialTheme.typography.bodyMedium)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = if (rule.alwaysAsk) {
+                                            "${rule.displayMerchant} (Variable)"
+                                        } else {
+                                            "${rule.displayMerchant} → ${rule.categoryId}$typeBadge"
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    if (rule.alwaysAsk) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.tertiaryContainer
+                                        ) {
+                                            Text(
+                                                text = "ALWAYS ASK",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
                                 Text(
-                                    text = rule.normalizedPattern,
+                                    text = "${rule.normalizedPattern}$dirBadge",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -650,6 +987,16 @@ internal fun AppUpdatesSubScreen(
 ) {
     val context = LocalContext.current
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+
+    fun checkCanInstall(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()
+
+    var canInstallUnknownApps by remember { mutableStateOf(checkCanInstall()) }
+
+    LifecycleResumeEffect(Unit) {
+        canInstallUnknownApps = checkCanInstall()
+        onPauseOrDispose {}
+    }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -790,14 +1137,15 @@ internal fun AppUpdatesSubScreen(
                         }
                     }
                     is AppUpdateState.ReadyToInstall -> {
+                        val stillNeedsPerm = st.needsUnknownSourcesPermission && !canInstallUnknownApps
                         Text(
-                            text = if (st.needsUnknownSourcesPermission) {
-                                "Allow LibreSave to install unknown apps in Android Settings, then tap Install Update below."
+                            text = if (stillNeedsPerm) {
+                                "Allow LibreSave to install unknown apps in Android Settings, then tap Install below."
                             } else {
                                 "${st.release.tagName} downloaded and ready to install."
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary
+                            color = if (stillNeedsPerm) MaterialTheme.colorScheme.primary else incomeColor()
                         )
                         Spacer(Modifier.height(8.dp))
                         Button(

@@ -4,7 +4,11 @@ import com.example.data.model.AlertStatus
 import com.example.data.model.RawAlertEntity
 import com.example.data.model.TxSource
 import com.example.data.model.TxType
+import com.example.data.prefs.AppSettingsRepository
 import com.example.data.repository.LedgerRepository
+import com.example.notifications.LibreSaveNotificationCenter
+import java.util.Calendar
+import java.util.Locale
 
 data class AlertIngestionResult(
     val status: String,
@@ -12,14 +16,19 @@ data class AlertIngestionResult(
     val summary: String
 )
 
-class AlertIngestionManager(private val repository: LedgerRepository) {
+class AlertIngestionManager(
+    private val repository: LedgerRepository,
+    private val settingsRepository: AppSettingsRepository? = null,
+    private val notificationCenter: LibreSaveNotificationCenter? = null
+) {
 
     suspend fun ingest(
         sourceType: String,
         sourceOrigin: String,
         title: String,
         body: String,
-        timestampMillis: Long = System.currentTimeMillis()
+        timestampMillis: Long = System.currentTimeMillis(),
+        isLiveCapture: Boolean = true
     ): AlertIngestionResult {
         // 1. Check user-defined Ignore Rules first (e.g. blocked spam senders or promo keywords)
         val ignoredRule = repository.findMatchingIgnoredRule(sourceOrigin, title, body)
@@ -61,15 +70,30 @@ class AlertIngestionManager(private val repository: LedgerRepository) {
             )
         }
 
-        // 3. Apply user-learned merchant rules (which can override merchant, category, AND txType!)
-        val matchedRule = repository.findMatchingRule("${parsed.merchant} $body")
-        val finalMerchant = matchedRule?.displayMerchant ?: parsed.merchant
-        val finalCategory = matchedRule?.categoryId ?: parsed.suggestedCategoryId
-        val finalType = matchedRule?.targetTxType ?: parsed.type
-        val needsReview = if (matchedRule != null) {
-            false
+        // 3. Apply direction-aware merchant rules (respecting `alwaysAsk == true` for variable-purpose contacts)
+        val rawDirection = if (parsed.type == TxType.INCOME) "CREDIT" else "DEBIT"
+        val matchedRule = repository.findMatchingRule("${parsed.merchant} $body", rawDirection = rawDirection)
+
+        val finalMerchant: String
+        val finalCategory: String
+        val finalType: String
+        val needsReview: Boolean
+
+        if (matchedRule != null && matchedRule.alwaysAsk) {
+            finalMerchant = matchedRule.displayMerchant.ifBlank { parsed.merchant }
+            finalCategory = parsed.suggestedCategoryId
+            finalType = parsed.type
+            needsReview = true
+        } else if (matchedRule != null) {
+            finalMerchant = matchedRule.displayMerchant
+            finalCategory = matchedRule.categoryId
+            finalType = matchedRule.targetTxType ?: parsed.type
+            needsReview = false
         } else {
-            parsed.needsReview || finalCategory == "other"
+            finalMerchant = parsed.merchant
+            finalCategory = parsed.suggestedCategoryId
+            finalType = parsed.type
+            needsReview = parsed.needsReview || finalCategory == "other"
         }
 
         val txSource = if (sourceType == "SMS") TxSource.SMS else TxSource.NOTIFICATION
@@ -115,6 +139,23 @@ class AlertIngestionManager(private val repository: LedgerRepository) {
             )
         )
 
+        // 4. Live capture notifications + Monthly Cap 80%/100% alert (never spammed during 60-day bulk scan!)
+        if (isLiveCapture && insertedId > 0L && notificationCenter != null) {
+            val catName = repository.getAllCategoriesOnce()
+                .firstOrNull { it.id == finalCategory }?.name ?: finalCategory
+            notificationCenter.postLiveTransactionCaptured(
+                txId = insertedId,
+                merchant = finalMerchant,
+                amountMinor = parsed.amountMinor,
+                txType = finalType,
+                categoryLabel = catName,
+                needsReview = needsReview
+            )
+            if (finalType == TxType.EXPENSE) {
+                evaluateMonthlyCapAlert()
+            }
+        }
+
         val typeLabel = when (finalType) {
             TxType.INCOME -> "income"
             TxType.NON_EXPENSE -> "non-expense"
@@ -132,4 +173,56 @@ class AlertIngestionManager(private val repository: LedgerRepository) {
             summary = summary
         )
     }
+
+    suspend fun evaluateMonthlyCapAlert() {
+        val settingsRepo = settingsRepository ?: return
+        val notif = notificationCenter ?: return
+        val settings = settingsRepo.getSettingsOnce()
+        if (!settings.notifyBudgetAndSubs || settings.monthlyCapMinor <= 0L) return
+
+        val nowCal = Calendar.getInstance()
+        val year = nowCal.get(Calendar.YEAR)
+        val month = nowCal.get(Calendar.MONTH)
+        val monthKey = String.format(Locale.US, "%04d-%02d", year, month + 1)
+
+        val monthStart = Calendar.getInstance().apply {
+            set(year, month, 1, 0, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val monthEnd = Calendar.getInstance().apply {
+            set(year, month, getActualMaximum(Calendar.DAY_OF_MONTH), 23, 59, 59)
+            set(Calendar.MILLISECOND, 999)
+        }.timeInMillis
+
+        val monthSpent = repository.getAllTransactionsOnce()
+            .filter { it.type == TxType.EXPENSE && it.timestampMillis in monthStart..monthEnd }
+            .sumOf { it.amountMinor }
+
+        val pct = ((monthSpent * 100L) / settings.monthlyCapMinor).toInt()
+        when {
+            pct >= 100 && settings.lastCap100AlertMonth != monthKey -> {
+                notif.postMonthlyCapWarning(
+                    monthKey = monthKey,
+                    percentUsed = pct,
+                    spentMinor = monthSpent,
+                    capMinor = settings.monthlyCapMinor,
+                    isExceeded = true
+                )
+                settingsRepo.update {
+                    it.copy(lastCap80AlertMonth = monthKey, lastCap100AlertMonth = monthKey)
+                }
+            }
+            pct >= 80 && settings.lastCap80AlertMonth != monthKey -> {
+                notif.postMonthlyCapWarning(
+                    monthKey = monthKey,
+                    percentUsed = pct,
+                    spentMinor = monthSpent,
+                    capMinor = settings.monthlyCapMinor,
+                    isExceeded = false
+                )
+                settingsRepo.update { it.copy(lastCap80AlertMonth = monthKey) }
+            }
+        }
+    }
 }
+

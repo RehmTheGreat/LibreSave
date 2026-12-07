@@ -55,8 +55,23 @@ data class AppSettings(
     val amoledBlack: Boolean = false,
     val accentPalette: AccentPalette = AccentPalette.SAGE,
     val compactMode: Boolean = false,
-    val currencySymbol: String = "Rs",
+    val currencySymbol: String = detectDefaultCurrencySymbol(),
     val monthlyCapMinor: Long = 200_000L,
+
+    // Agent Chat Display & Typography Customization
+    val showMessageTimestamps: Boolean = false,
+    val showTokenSpeed: Boolean = false,
+    val appFontScale: Float = 1.0f,
+    val agentFontSizeSp: Float = 16f,
+
+    // Unified Notification Channel Toggles
+    val notifyDownloads: Boolean = true,
+    val notifyLiveTransactions: Boolean = true,
+    val notifyBudgetAndSubs: Boolean = true,
+    val notifyUpdates: Boolean = true,
+    val notifyReviewDigest: Boolean = false,
+    val lastCap80AlertMonth: String = "",
+    val lastCap100AlertMonth: String = "",
 
     // Automatic Bank Capture
     val autoCaptureNotifications: Boolean = true,
@@ -86,8 +101,8 @@ data class AppSettings(
     val cachedCustomModelsJson: String = "[]",
 
     // On-device Native GGUF Inference
-    val activeLocalModelId: String = LibreSaveDatabase.MODEL_LFM3_ID,
-    val localCpuThreads: Int = 4,
+    val activeLocalModelId: String = LibreSaveDatabase.MODEL_QWEN3_ID,
+    val localCpuThreads: Int = defaultCpuThreads(),
     val localIdleUnloadSeconds: Int = 90,
     val localMaxTokens: Int = 1024,
     val localTemperature: Float = 0.25f,
@@ -97,6 +112,10 @@ data class AppSettings(
     val accountNumber16: String = "",
     val lastServerSyncMillis: Long = 0L,
     val autoBackupEnabled: Boolean = false,
+    val lastBackupError: String = "",
+
+    // Subscriptions auto-detection dismissals
+    val dismissedSubPatterns: Set<String> = emptySet(),
 
     // In-App GitHub Release Auto-Updater
     val autoCheckUpdates: Boolean = true,
@@ -120,6 +139,23 @@ data class AppSettings(
 
     companion object {
         const val DEFAULT_SERVER_URL = "https://libresave.rehmthegreat.me"
+
+        fun defaultCpuThreads(): Int =
+            (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 6)
+
+        fun detectDefaultCurrencySymbol(locale: java.util.Locale = java.util.Locale.getDefault()): String {
+            val code = runCatching { java.util.Currency.getInstance(locale).currencyCode }.getOrNull()
+            return when (code) {
+                "PKR" -> "Rs"
+                "INR" -> "₹"
+                "EUR" -> "€"
+                "GBP" -> "£"
+                "JPY", "CNY" -> "¥"
+                "AED" -> "AED"
+                "SAR" -> "SAR"
+                else -> "$"
+            }
+        }
 
         private val legacyStaleChatGptIds = setOf(
             "gpt-4o-mini",
@@ -181,6 +217,19 @@ class AppSettingsRepository(private val context: Context) {
         val CURRENCY_SYMBOL = stringPreferencesKey("currency_symbol")
         val MONTHLY_CAP_MINOR = longPreferencesKey("monthly_cap_minor")
 
+        val SHOW_MESSAGE_TIMESTAMPS = booleanPreferencesKey("show_message_timestamps")
+        val SHOW_TOKEN_SPEED = booleanPreferencesKey("show_token_speed")
+        val APP_FONT_SCALE = floatPreferencesKey("app_font_scale")
+        val AGENT_FONT_SIZE_SP = floatPreferencesKey("agent_font_size_sp")
+
+        val NOTIFY_DOWNLOADS = booleanPreferencesKey("notify_downloads")
+        val NOTIFY_LIVE_TX = booleanPreferencesKey("notify_live_tx")
+        val NOTIFY_BUDGET_SUBS = booleanPreferencesKey("notify_budget_subs")
+        val NOTIFY_UPDATES = booleanPreferencesKey("notify_updates")
+        val NOTIFY_REVIEW_DIGEST = booleanPreferencesKey("notify_review_digest")
+        val LAST_CAP_80_MONTH = stringPreferencesKey("last_cap_80_month")
+        val LAST_CAP_100_MONTH = stringPreferencesKey("last_cap_100_month")
+
         val AUTO_CAPTURE_NOTIF = booleanPreferencesKey("auto_capture_notif")
         val AUTO_CAPTURE_SMS = booleanPreferencesKey("auto_capture_sms")
         val WATCHED_PACKAGES = stringSetPreferencesKey("watched_packages")
@@ -214,6 +263,9 @@ class AppSettingsRepository(private val context: Context) {
         val ACCOUNT_NUMBER_16 = stringPreferencesKey("account_number_16")
         val LAST_SERVER_SYNC = longPreferencesKey("last_server_sync")
         val AUTO_BACKUP_ENABLED = booleanPreferencesKey("auto_backup_enabled")
+        val LAST_BACKUP_ERROR = stringPreferencesKey("last_backup_error")
+
+        val DISMISSED_SUB_PATTERNS = stringSetPreferencesKey("dismissed_sub_patterns")
 
         val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         val LAST_UPDATE_CHECK = longPreferencesKey("last_update_check")
@@ -226,7 +278,7 @@ class AppSettingsRepository(private val context: Context) {
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
         val storedLocalId = prefs[Keys.ACTIVE_LOCAL_MODEL_ID]
         val cleanLocalId = if (storedLocalId.isNullOrBlank() || storedLocalId in LibreSaveDatabase.legacyLocalModelIds) {
-            LibreSaveDatabase.MODEL_LFM3_ID
+            LibreSaveDatabase.MODEL_QWEN3_ID
         } else {
             storedLocalId
         }
@@ -238,8 +290,21 @@ class AppSettingsRepository(private val context: Context) {
             amoledBlack = prefs[Keys.AMOLED_BLACK] ?: false,
             accentPalette = prefs[Keys.ACCENT_PALETTE]?.let { runCatching { AccentPalette.valueOf(it) }.getOrNull() } ?: AccentPalette.SAGE,
             compactMode = prefs[Keys.COMPACT_MODE] ?: false,
-            currencySymbol = prefs[Keys.CURRENCY_SYMBOL] ?: "$",
+            currencySymbol = prefs[Keys.CURRENCY_SYMBOL] ?: AppSettings.detectDefaultCurrencySymbol(),
             monthlyCapMinor = prefs[Keys.MONTHLY_CAP_MINOR] ?: 200_000L,
+
+            showMessageTimestamps = prefs[Keys.SHOW_MESSAGE_TIMESTAMPS] ?: false,
+            showTokenSpeed = prefs[Keys.SHOW_TOKEN_SPEED] ?: false,
+            appFontScale = (prefs[Keys.APP_FONT_SCALE] ?: 1.0f).coerceIn(0.85f, 1.35f),
+            agentFontSizeSp = (prefs[Keys.AGENT_FONT_SIZE_SP] ?: 16f).coerceIn(14f, 22f),
+
+            notifyDownloads = prefs[Keys.NOTIFY_DOWNLOADS] ?: true,
+            notifyLiveTransactions = prefs[Keys.NOTIFY_LIVE_TX] ?: true,
+            notifyBudgetAndSubs = prefs[Keys.NOTIFY_BUDGET_SUBS] ?: true,
+            notifyUpdates = prefs[Keys.NOTIFY_UPDATES] ?: true,
+            notifyReviewDigest = prefs[Keys.NOTIFY_REVIEW_DIGEST] ?: false,
+            lastCap80AlertMonth = prefs[Keys.LAST_CAP_80_MONTH] ?: "",
+            lastCap100AlertMonth = prefs[Keys.LAST_CAP_100_MONTH] ?: "",
 
             autoCaptureNotifications = prefs[Keys.AUTO_CAPTURE_NOTIF] ?: true,
             autoCaptureSms = prefs[Keys.AUTO_CAPTURE_SMS] ?: true,
@@ -266,7 +331,7 @@ class AppSettingsRepository(private val context: Context) {
             cachedCustomModelsJson = prefs[Keys.CACHED_CUSTOM_MODELS] ?: "[]",
 
             activeLocalModelId = cleanLocalId,
-            localCpuThreads = (prefs[Keys.LOCAL_CPU_THREADS] ?: 4).coerceIn(2, 8),
+            localCpuThreads = (prefs[Keys.LOCAL_CPU_THREADS] ?: AppSettings.defaultCpuThreads()).coerceIn(2, 8),
             localIdleUnloadSeconds = (prefs[Keys.LOCAL_IDLE_UNLOAD_SEC] ?: 90).coerceIn(30, 300),
             localMaxTokens = prefs[Keys.LOCAL_MAX_TOKENS] ?: 1024,
             localTemperature = prefs[Keys.LOCAL_TEMPERATURE] ?: 0.25f,
@@ -275,6 +340,9 @@ class AppSettingsRepository(private val context: Context) {
             accountNumber16 = prefs[Keys.ACCOUNT_NUMBER_16] ?: "",
             lastServerSyncMillis = prefs[Keys.LAST_SERVER_SYNC] ?: 0L,
             autoBackupEnabled = prefs[Keys.AUTO_BACKUP_ENABLED] ?: false,
+            lastBackupError = prefs[Keys.LAST_BACKUP_ERROR] ?: "",
+
+            dismissedSubPatterns = prefs[Keys.DISMISSED_SUB_PATTERNS] ?: emptySet(),
 
             autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
             lastUpdateCheckMillis = prefs[Keys.LAST_UPDATE_CHECK] ?: 0L,
@@ -302,6 +370,19 @@ class AppSettingsRepository(private val context: Context) {
             prefs[Keys.COMPACT_MODE] = s.compactMode
             prefs[Keys.CURRENCY_SYMBOL] = s.currencySymbol
             prefs[Keys.MONTHLY_CAP_MINOR] = s.monthlyCapMinor
+
+            prefs[Keys.SHOW_MESSAGE_TIMESTAMPS] = s.showMessageTimestamps
+            prefs[Keys.SHOW_TOKEN_SPEED] = s.showTokenSpeed
+            prefs[Keys.APP_FONT_SCALE] = s.appFontScale.coerceIn(0.85f, 1.35f)
+            prefs[Keys.AGENT_FONT_SIZE_SP] = s.agentFontSizeSp.coerceIn(14f, 22f)
+
+            prefs[Keys.NOTIFY_DOWNLOADS] = s.notifyDownloads
+            prefs[Keys.NOTIFY_LIVE_TX] = s.notifyLiveTransactions
+            prefs[Keys.NOTIFY_BUDGET_SUBS] = s.notifyBudgetAndSubs
+            prefs[Keys.NOTIFY_UPDATES] = s.notifyUpdates
+            prefs[Keys.NOTIFY_REVIEW_DIGEST] = s.notifyReviewDigest
+            prefs[Keys.LAST_CAP_80_MONTH] = s.lastCap80AlertMonth
+            prefs[Keys.LAST_CAP_100_MONTH] = s.lastCap100AlertMonth
 
             prefs[Keys.AUTO_CAPTURE_NOTIF] = s.autoCaptureNotifications
             prefs[Keys.AUTO_CAPTURE_SMS] = s.autoCaptureSms
@@ -336,6 +417,9 @@ class AppSettingsRepository(private val context: Context) {
             prefs[Keys.ACCOUNT_NUMBER_16] = s.accountNumber16
             prefs[Keys.LAST_SERVER_SYNC] = s.lastServerSyncMillis
             prefs[Keys.AUTO_BACKUP_ENABLED] = s.autoBackupEnabled
+            prefs[Keys.LAST_BACKUP_ERROR] = s.lastBackupError
+
+            prefs[Keys.DISMISSED_SUB_PATTERNS] = s.dismissedSubPatterns
 
             prefs[Keys.AUTO_CHECK_UPDATES] = s.autoCheckUpdates
             prefs[Keys.LAST_UPDATE_CHECK] = s.lastUpdateCheckMillis
@@ -346,3 +430,4 @@ class AppSettingsRepository(private val context: Context) {
         }
     }
 }
+

@@ -12,6 +12,7 @@ import com.example.data.model.IgnoredAlertRuleEntity
 import com.example.data.model.LocalModelEntity
 import com.example.data.model.MerchantRuleEntity
 import com.example.data.model.RawAlertEntity
+import com.example.data.model.SubscriptionEntity
 import com.example.data.model.TransactionEntity
 import kotlinx.coroutines.flow.Flow
 
@@ -25,6 +26,12 @@ interface TransactionDao {
 
     @Query("SELECT * FROM transactions ORDER BY timestampMillis DESC, id DESC")
     suspend fun getAllOnce(): List<TransactionEntity>
+
+    @Query("SELECT * FROM transactions WHERE id = :id")
+    suspend fun getById(id: Long): TransactionEntity?
+
+    @Query("SELECT * FROM transactions WHERE LOWER(merchant) LIKE '%' || LOWER(:pattern) || '%' OR LOWER(rawDescription) LIKE '%' || LOWER(:pattern) || '%' OR LOWER(note) LIKE '%' || LOWER(:pattern) || '%'")
+    suspend fun findMatchingPattern(pattern: String): List<TransactionEntity>
 
     @Query("SELECT * FROM transactions WHERE needsReview = 1 ORDER BY timestampMillis DESC")
     fun observeNeedsReview(): Flow<List<TransactionEntity>>
@@ -54,6 +61,9 @@ interface TransactionDao {
         categoryId: String,
         txType: String
     ): Int
+
+    @Query("UPDATE transactions SET needsReview = 1 WHERE LOWER(merchant) LIKE '%' || LOWER(:pattern) || '%' OR LOWER(rawDescription) LIKE '%' || LOWER(:pattern) || '%'")
+    suspend fun markNeedsReviewByPattern(pattern: String): Int
 
     @Query("UPDATE transactions SET type = :txType, categoryId = :categoryId, needsReview = 0 WHERE id = :id")
     suspend fun updateTypeAndCategory(id: Long, txType: String, categoryId: String): Int
@@ -94,6 +104,12 @@ interface MerchantRuleDao {
     @Query("SELECT * FROM merchant_rules ORDER BY LENGTH(normalizedPattern) DESC")
     suspend fun getAllOnce(): List<MerchantRuleEntity>
 
+    @Query("SELECT * FROM merchant_rules WHERE id = :id")
+    suspend fun getById(id: Long): MerchantRuleEntity?
+
+    @Query("SELECT * FROM merchant_rules WHERE normalizedPattern = :pattern LIMIT 1")
+    suspend fun getByNormalizedPattern(pattern: String): MerchantRuleEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(rule: MerchantRuleEntity): Long
 
@@ -105,6 +121,9 @@ interface MerchantRuleDao {
 
     @Query("DELETE FROM merchant_rules WHERE id = :id")
     suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM merchant_rules WHERE normalizedPattern = :pattern")
+    suspend fun deleteByNormalizedPattern(pattern: String)
 
     @Query("DELETE FROM merchant_rules")
     suspend fun deleteAll()
@@ -175,11 +194,23 @@ interface ChatMessageDao {
     @Query("SELECT * FROM chat_messages ORDER BY timestampMillis ASC, id ASC")
     suspend fun getAllOnce(): List<ChatMessageEntity>
 
+    @Query("SELECT * FROM chat_messages WHERE id >= :minId ORDER BY timestampMillis ASC, id ASC")
+    suspend fun getMessagesFromId(minId: Long): List<ChatMessageEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(message: ChatMessageEntity): Long
 
     @Query("UPDATE chat_messages SET actionApplied = :applied, actionDismissed = :dismissed WHERE id = :id")
     suspend fun updateActionState(id: Long, applied: Boolean, dismissed: Boolean)
+
+    @Query("UPDATE chat_messages SET undoSnapshotJson = :undoJson WHERE id = :id")
+    suspend fun updateUndoSnapshot(id: Long, undoJson: String?)
+
+    @Query("UPDATE chat_messages SET content = :content WHERE id = :id")
+    suspend fun updateContent(id: Long, content: String)
+
+    @Query("DELETE FROM chat_messages WHERE id >= :minId")
+    suspend fun deleteMessagesFromId(minId: Long)
 
     @Query("DELETE FROM chat_messages")
     suspend fun clearAll()
@@ -217,3 +248,37 @@ interface LocalModelDao {
     @Query("DELETE FROM local_models WHERE id = :id")
     suspend fun deleteById(id: String)
 }
+
+@Dao
+interface SubscriptionDao {
+    @Query("SELECT * FROM subscriptions ORDER BY status ASC, nextBillingMillis ASC")
+    fun observeAll(): Flow<List<SubscriptionEntity>>
+
+    @Query("SELECT * FROM subscriptions ORDER BY status ASC, nextBillingMillis ASC")
+    suspend fun getAllOnce(): List<SubscriptionEntity>
+
+    @Query("SELECT * FROM subscriptions WHERE id = :id")
+    suspend fun getById(id: Long): SubscriptionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(sub: SubscriptionEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(subs: List<SubscriptionEntity>)
+
+    @Update
+    suspend fun update(sub: SubscriptionEntity)
+
+    @Query("UPDATE subscriptions SET lastNotifiedCycleMillis = :cycleMillis WHERE id = :id")
+    suspend fun markNotified(id: Long, cycleMillis: Long)
+
+    @Query("UPDATE subscriptions SET status = :status WHERE id = :id")
+    suspend fun updateStatus(id: Long, status: String)
+
+    @Query("DELETE FROM subscriptions WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM subscriptions")
+    suspend fun deleteAll()
+}
+

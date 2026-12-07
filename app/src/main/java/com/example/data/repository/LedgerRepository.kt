@@ -11,6 +11,9 @@ import com.example.data.model.LocalRuntimeType
 import com.example.data.model.MerchantRuleEntity
 import com.example.data.model.ModelDownloadStatus
 import com.example.data.model.RawAlertEntity
+import com.example.data.model.SubscriptionCycle
+import com.example.data.model.SubscriptionEntity
+import com.example.data.model.SubscriptionStatus
 import com.example.data.model.TransactionEntity
 import com.example.data.model.TxSource
 import com.example.data.model.TxType
@@ -41,6 +44,7 @@ class LedgerRepository(
     val chatMessagesFlow: Flow<List<ChatMessageEntity>> = db.chatMessageDao().observeAll()
     val localModelsFlow: Flow<List<LocalModelEntity>> = db.localModelDao().observeAll()
     val needsReviewFlow: Flow<List<TransactionEntity>> = db.transactionDao().observeNeedsReview()
+    val subscriptionsFlow: Flow<List<SubscriptionEntity>> = db.subscriptionDao().observeAll()
 
     suspend fun ensureSeeded() {
         val existingCats = db.categoryDao().getAllOnce()
@@ -59,6 +63,7 @@ class LedgerRepository(
         val existingModels = db.localModelDao().getAllOnce()
         existingModels.forEach { m ->
             if (m.id in LibreSaveDatabase.legacyLocalModelIds) {
+                // Remove incompatible legacy preset row (user-imported custom_*.gguf rows are untouched)
                 db.localModelDao().deleteById(m.id)
             } else if (m.status == ModelDownloadStatus.DOWNLOADING) {
                 db.localModelDao().updateDownloadState(m.id, ModelDownloadStatus.NOT_DOWNLOADED, 0, "", 0L)
@@ -108,6 +113,16 @@ class LedgerRepository(
         return db.transactionDao().insertIgnore(entity)
     }
 
+    suspend fun getTransactionById(id: Long): TransactionEntity? = db.transactionDao().getById(id)
+
+    suspend fun findTransactionsMatchingPattern(pattern: String): List<TransactionEntity> {
+        val clean = pattern.trim()
+        if (clean.length < 2) return emptyList()
+        return db.transactionDao().findMatchingPattern(clean)
+    }
+
+    suspend fun reinsertTransaction(tx: TransactionEntity): Long = db.transactionDao().upsert(tx)
+
     suspend fun updateTransaction(tx: TransactionEntity) = db.transactionDao().update(tx)
 
     suspend fun updateTransactionTypeAndCategory(id: Long, txType: String, categoryId: String): Int =
@@ -136,19 +151,32 @@ class LedgerRepository(
         )
     }
 
-    suspend fun findMatchingRule(merchantOrNarration: String): MerchantRuleEntity? {
-        val normalized = normalizePattern(merchantOrNarration)
-        if (normalized.isBlank()) return null
+    /**
+     * Direction-aware, non-over-broad rule matching.
+     * Uses ONLY `normalizedInput.contains(rule.normalizedPattern)` with minimum length >= 3,
+     * never reverse substring match, and respects optional `directionFilter` ("DEBIT" / "CREDIT").
+     */
+    suspend fun findMatchingRule(
+        merchantOrNarration: String,
+        rawDirection: String? = null
+    ): MerchantRuleEntity? {
         val rules = db.merchantRuleDao().getAllOnce()
-        val matched = rules.firstOrNull { rule ->
-            rule.normalizedPattern.length >= 2 &&
-                (normalized.contains(rule.normalizedPattern) || rule.normalizedPattern.contains(normalized))
-        }
+        val matched = matchRuleForInput(merchantOrNarration, rules, rawDirection)
         if (matched != null) {
             runCatching { db.merchantRuleDao().incrementMatchCount(matched.id) }
         }
         return matched
     }
+
+    suspend fun getRuleById(id: Long): MerchantRuleEntity? = db.merchantRuleDao().getById(id)
+
+    suspend fun getRuleByNormalizedPattern(pattern: String): MerchantRuleEntity? =
+        db.merchantRuleDao().getByNormalizedPattern(normalizePattern(pattern))
+
+    suspend fun upsertRuleRaw(rule: MerchantRuleEntity): Long = db.merchantRuleDao().upsert(rule)
+
+    suspend fun deleteRuleByNormalizedPattern(pattern: String) =
+        db.merchantRuleDao().deleteByNormalizedPattern(normalizePattern(pattern))
 
     suspend fun saveMerchantRuleAndApply(
         rawPattern: String,
@@ -156,25 +184,34 @@ class LedgerRepository(
         categoryId: String,
         targetTxType: String? = null,
         explanation: String = "",
-        createdFrom: String = "AI_CLARIFY"
+        createdFrom: String = "AI_CLARIFY",
+        directionFilter: String? = null,
+        alwaysAsk: Boolean = false,
+        applyToExisting: Boolean = true
     ): Int {
         val normalized = normalizePattern(rawPattern)
-        if (normalized.isBlank()) return 0
+        if (normalized.length < 2) return 0
         val cleanDisplay = displayMerchant.trim().ifEmpty { rawPattern.trim() }
         val resolvedType = targetTxType?.uppercase(Locale.US)?.takeIf {
             it == TxType.EXPENSE || it == TxType.INCOME || it == TxType.NON_EXPENSE
+        }
+        val cleanDir = directionFilter?.uppercase(Locale.US)?.takeIf {
+            it == "DEBIT" || it == "CREDIT"
         }
         db.merchantRuleDao().upsert(
             MerchantRuleEntity(
                 normalizedPattern = normalized,
                 displayMerchant = cleanDisplay,
                 categoryId = categoryId,
-                targetTxType = resolvedType,
+                targetTxType = if (alwaysAsk) null else resolvedType,
+                directionFilter = cleanDir,
+                alwaysAsk = alwaysAsk,
                 explanation = explanation.trim(),
                 createdFrom = createdFrom,
                 updatedAt = System.currentTimeMillis()
             )
         )
+        if (!applyToExisting || alwaysAsk) return 0
         return if (resolvedType != null) {
             db.transactionDao().recategorizeAndRetypeByPattern(
                 pattern = rawPattern.trim(),
@@ -191,7 +228,55 @@ class LedgerRepository(
         }
     }
 
+    suspend fun markContactVariablePurpose(
+        rawPattern: String,
+        displayMerchant: String,
+        explanation: String = "Variable purpose contact — always ask",
+        createdFrom: String = "AGENT",
+        markExistingNeedsReview: Boolean = false
+    ): Int {
+        val normalized = normalizePattern(rawPattern)
+        if (normalized.length < 2) return 0
+        val cleanDisplay = displayMerchant.trim().ifEmpty { rawPattern.trim() }
+        db.merchantRuleDao().upsert(
+            MerchantRuleEntity(
+                normalizedPattern = normalized,
+                displayMerchant = cleanDisplay,
+                categoryId = "other",
+                targetTxType = null,
+                directionFilter = null,
+                alwaysAsk = true,
+                explanation = explanation.trim(),
+                createdFrom = createdFrom,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        return if (markExistingNeedsReview) {
+            db.transactionDao().markNeedsReviewByPattern(rawPattern.trim())
+        } else {
+            0
+        }
+    }
+
     suspend fun deleteRule(id: Long) = db.merchantRuleDao().deleteById(id)
+
+    // --- Subscriptions & Free Trials ---
+
+    suspend fun getAllSubscriptionsOnce(): List<SubscriptionEntity> = db.subscriptionDao().getAllOnce()
+
+    suspend fun getSubscriptionById(id: Long): SubscriptionEntity? = db.subscriptionDao().getById(id)
+
+    suspend fun upsertSubscription(sub: SubscriptionEntity): Long = db.subscriptionDao().upsert(sub)
+
+    suspend fun updateSubscription(sub: SubscriptionEntity) = db.subscriptionDao().update(sub)
+
+    suspend fun updateSubscriptionStatus(id: Long, status: String) =
+        db.subscriptionDao().updateStatus(id, status)
+
+    suspend fun markSubscriptionNotified(id: Long, cycleMillis: Long) =
+        db.subscriptionDao().markNotified(id, cycleMillis)
+
+    suspend fun deleteSubscription(id: Long) = db.subscriptionDao().deleteById(id)
 
     // --- User Classification Memories (Conversational Learning) ---
 
@@ -263,10 +348,24 @@ class LedgerRepository(
 
     suspend fun clearAlerts() = db.rawAlertDao().clearAll()
 
+    // --- Agent Chat Messages & Edit/Undo Support ---
+
     suspend fun addChatMessage(message: ChatMessageEntity): Long = db.chatMessageDao().insert(message)
 
     suspend fun updateChatActionState(id: Long, applied: Boolean, dismissed: Boolean) =
         db.chatMessageDao().updateActionState(id, applied, dismissed)
+
+    suspend fun updateChatUndoSnapshot(id: Long, undoJson: String?) =
+        db.chatMessageDao().updateUndoSnapshot(id, undoJson)
+
+    suspend fun getChatMessagesFromId(minId: Long): List<ChatMessageEntity> =
+        db.chatMessageDao().getMessagesFromId(minId)
+
+    suspend fun deleteChatMessagesFromId(minId: Long) =
+        db.chatMessageDao().deleteMessagesFromId(minId)
+
+    suspend fun updateChatMessageContent(id: Long, content: String) =
+        db.chatMessageDao().updateContent(id, content)
 
     suspend fun clearChat() = db.chatMessageDao().clearAll()
 
@@ -297,10 +396,11 @@ class LedgerRepository(
         val rules = db.merchantRuleDao().getAllOnce()
         val memories = db.classificationMemoryDao().getAllOnce()
         val ignoredRules = db.ignoredAlertRuleDao().getAllOnce()
+        val subscriptions = db.subscriptionDao().getAllOnce()
         val localModels = db.localModelDao().getAllOnce()
 
         val root = JSONObject()
-        root.put("schemaVersion", 3)
+        root.put("schemaVersion", 4)
         root.put("app", "LibreSave")
         root.put("exportedAt", System.currentTimeMillis())
 
@@ -312,9 +412,19 @@ class LedgerRepository(
             put("compactMode", settings.compactMode)
             put("currencySymbol", settings.currencySymbol)
             put("monthlyCapMinor", settings.monthlyCapMinor)
+            put("showMessageTimestamps", settings.showMessageTimestamps)
+            put("showTokenSpeed", settings.showTokenSpeed)
+            put("appFontScale", settings.appFontScale.toDouble())
+            put("agentFontSizeSp", settings.agentFontSizeSp.toDouble())
+            put("notifyDownloads", settings.notifyDownloads)
+            put("notifyLiveTransactions", settings.notifyLiveTransactions)
+            put("notifyBudgetAndSubs", settings.notifyBudgetAndSubs)
+            put("notifyUpdates", settings.notifyUpdates)
+            put("notifyReviewDigest", settings.notifyReviewDigest)
             put("autoCaptureNotifications", settings.autoCaptureNotifications)
             put("autoCaptureSms", settings.autoCaptureSms)
             put("watchedPackages", JSONArray(settings.watchedPackages.toList()))
+            put("dismissedSubPatterns", JSONArray(settings.dismissedSubPatterns.toList()))
             put("activeProvider", settings.activeProvider.name)
             put("geminiApiKey", settings.geminiApiKey)
             put("geminiModelId", settings.geminiModelId)
@@ -357,6 +467,8 @@ class LedgerRepository(
                 put("displayMerchant", r.displayMerchant)
                 put("categoryId", r.categoryId)
                 if (r.targetTxType != null) put("targetTxType", r.targetTxType)
+                if (r.directionFilter != null) put("directionFilter", r.directionFilter)
+                put("alwaysAsk", r.alwaysAsk)
                 put("explanation", r.explanation)
                 put("createdFrom", r.createdFrom)
                 put("matchCount", r.matchCount)
@@ -386,6 +498,27 @@ class LedgerRepository(
             })
         }
         root.put("ignoredAlertRules", ignArr)
+
+        val subsArr = JSONArray()
+        subscriptions.forEach { sub ->
+            subsArr.put(JSONObject().apply {
+                put("name", sub.name)
+                put("amountMinor", sub.amountMinor)
+                put("billingCycle", sub.billingCycle)
+                put("customCycleDays", sub.customCycleDays)
+                put("isFreeTrial", sub.isFreeTrial)
+                if (sub.trialEndMillis != null) put("trialEndMillis", sub.trialEndMillis)
+                put("nextBillingMillis", sub.nextBillingMillis)
+                put("remindDaysBefore", sub.remindDaysBefore)
+                put("status", sub.status)
+                put("categoryId", sub.categoryId)
+                put("cancelUrl", sub.cancelUrl)
+                put("notes", sub.notes)
+                put("autoDetected", sub.autoDetected)
+                put("createdAt", sub.createdAt)
+            })
+        }
+        root.put("subscriptions", subsArr)
 
         val txArr = JSONArray()
         transactions.forEach { t ->
@@ -457,6 +590,8 @@ class LedgerRepository(
                         displayMerchant = o.getString("displayMerchant"),
                         categoryId = o.getString("categoryId"),
                         targetTxType = o.optString("targetTxType", "").takeIf { it.isNotBlank() },
+                        directionFilter = o.optString("directionFilter", "").takeIf { it.isNotBlank() },
+                        alwaysAsk = o.optBoolean("alwaysAsk", false),
                         explanation = o.optString("explanation", ""),
                         createdFrom = o.optString("createdFrom", "BACKUP"),
                         matchCount = o.optInt("matchCount", 1),
@@ -507,6 +642,43 @@ class LedgerRepository(
                 }
             }
             if (list.isNotEmpty()) db.ignoredAlertRuleDao().upsertAll(list)
+        }
+
+        val subsArr = root.optJSONArray("subscriptions")
+        if (subsArr != null) {
+            val existingKeys = db.subscriptionDao().getAllOnce().map {
+                "${normalizePattern(it.name)}|${it.amountMinor}|${it.billingCycle}"
+            }.toSet()
+            val toAdd = mutableListOf<SubscriptionEntity>()
+            for (i in 0 until subsArr.length()) {
+                val o = subsArr.getJSONObject(i)
+                val name = o.optString("name", "").trim()
+                if (name.isBlank()) continue
+                val amountMinor = o.optLong("amountMinor", 0L)
+                val cycle = o.optString("billingCycle", SubscriptionCycle.MONTHLY)
+                val key = "${normalizePattern(name)}|$amountMinor|$cycle"
+                if (key !in existingKeys) {
+                    toAdd.add(
+                        SubscriptionEntity(
+                            name = name,
+                            amountMinor = amountMinor,
+                            billingCycle = cycle,
+                            customCycleDays = o.optInt("customCycleDays", 30),
+                            isFreeTrial = o.optBoolean("isFreeTrial", false),
+                            trialEndMillis = if (o.has("trialEndMillis") && !o.isNull("trialEndMillis")) o.optLong("trialEndMillis") else null,
+                            nextBillingMillis = o.optLong("nextBillingMillis", System.currentTimeMillis() + 30L * SubscriptionEntity.DAY_MS),
+                            remindDaysBefore = o.optInt("remindDaysBefore", 2),
+                            status = o.optString("status", SubscriptionStatus.ACTIVE),
+                            categoryId = o.optString("categoryId", "subscriptions"),
+                            cancelUrl = o.optString("cancelUrl", ""),
+                            notes = o.optString("notes", ""),
+                            autoDetected = o.optBoolean("autoDetected", false),
+                            createdAt = o.optLong("createdAt", System.currentTimeMillis())
+                        )
+                    )
+                }
+            }
+            if (toAdd.isNotEmpty()) db.subscriptionDao().upsertAll(toAdd)
         }
 
         val txArr = root.optJSONArray("transactions")
@@ -568,10 +740,17 @@ class LedgerRepository(
                     watchedSet.add(watchedArr.getString(i))
                 }
             }
+            val dismissedSet = mutableSetOf<String>()
+            val dismissedArr = s.optJSONArray("dismissedSubPatterns")
+            if (dismissedArr != null) {
+                for (i in 0 until dismissedArr.length()) {
+                    dismissedSet.add(dismissedArr.getString(i))
+                }
+            }
             settingsRepo.update { current ->
                 val restoredLocalId = s.optString("activeLocalModelId", current.activeLocalModelId)
                 val safeLocalId = if (restoredLocalId in LibreSaveDatabase.legacyLocalModelIds) {
-                    LibreSaveDatabase.MODEL_LFM3_ID
+                    LibreSaveDatabase.MODEL_QWEN3_ID
                 } else {
                     restoredLocalId
                 }
@@ -583,9 +762,19 @@ class LedgerRepository(
                     compactMode = s.optBoolean("compactMode", current.compactMode),
                     currencySymbol = s.optString("currencySymbol", current.currencySymbol),
                     monthlyCapMinor = s.optLong("monthlyCapMinor", current.monthlyCapMinor),
+                    showMessageTimestamps = s.optBoolean("showMessageTimestamps", current.showMessageTimestamps),
+                    showTokenSpeed = s.optBoolean("showTokenSpeed", current.showTokenSpeed),
+                    appFontScale = s.optDouble("appFontScale", current.appFontScale.toDouble()).toFloat().coerceIn(0.85f, 1.35f),
+                    agentFontSizeSp = s.optDouble("agentFontSizeSp", current.agentFontSizeSp.toDouble()).toFloat().coerceIn(14f, 22f),
+                    notifyDownloads = s.optBoolean("notifyDownloads", current.notifyDownloads),
+                    notifyLiveTransactions = s.optBoolean("notifyLiveTransactions", current.notifyLiveTransactions),
+                    notifyBudgetAndSubs = s.optBoolean("notifyBudgetAndSubs", current.notifyBudgetAndSubs),
+                    notifyUpdates = s.optBoolean("notifyUpdates", current.notifyUpdates),
+                    notifyReviewDigest = s.optBoolean("notifyReviewDigest", current.notifyReviewDigest),
                     autoCaptureNotifications = s.optBoolean("autoCaptureNotifications", current.autoCaptureNotifications),
                     autoCaptureSms = s.optBoolean("autoCaptureSms", current.autoCaptureSms),
                     watchedPackages = if (watchedSet.isNotEmpty()) watchedSet else current.watchedPackages,
+                    dismissedSubPatterns = if (dismissedSet.isNotEmpty()) dismissedSet else current.dismissedSubPatterns,
                     activeProvider = AiProviderType.fromStored(s.optString("activeProvider", current.activeProvider.name)),
                     geminiApiKey = s.optString("geminiApiKey", current.geminiApiKey),
                     geminiModelId = s.optString("geminiModelId", current.geminiModelId),
@@ -653,6 +842,38 @@ class LedgerRepository(
                 .take(48)
         }
 
+        /**
+         * Pure direction-aware rule matcher:
+         * - Only matches if `normalizedInput.contains(rule.normalizedPattern)` (never reverse-contains!)
+         * - Enforces `rule.normalizedPattern.length >= 3`
+         * - Respects `directionFilter` ("DEBIT" / "CREDIT" / null)
+         * - Prefers direction-specific match over wildcard, then longest normalizedPattern
+         */
+        fun matchRuleForInput(
+            merchantOrNarration: String,
+            rules: List<MerchantRuleEntity>,
+            rawDirection: String? = null
+        ): MerchantRuleEntity? {
+            val normalized = normalizePattern(merchantOrNarration)
+            if (normalized.length < 3) return null
+            val cleanDir = rawDirection?.uppercase(Locale.US)?.takeIf { it == "DEBIT" || it == "CREDIT" }
+
+            return rules
+                .filter { rule ->
+                    rule.normalizedPattern.length >= 3 &&
+                        normalized.contains(rule.normalizedPattern) &&
+                        (rule.directionFilter.isNullOrBlank() ||
+                            cleanDir == null ||
+                            rule.directionFilter.equals(cleanDir, ignoreCase = true))
+                }
+                .sortedWith(
+                    compareByDescending<MerchantRuleEntity> {
+                        cleanDir != null && it.directionFilter.equals(cleanDir, ignoreCase = true)
+                    }.thenByDescending { it.normalizedPattern.length }
+                )
+                .firstOrNull()
+        }
+
         fun buildDedupeHash(
             amountMinor: Long,
             type: String,
@@ -678,3 +899,4 @@ data class RestoreSummary(
     val rulesRestored: Int,
     val settingsRestored: Boolean
 )
+

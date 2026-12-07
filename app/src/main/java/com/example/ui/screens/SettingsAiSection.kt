@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -57,7 +58,11 @@ import com.example.data.model.ModelDownloadStatus
 import com.example.data.prefs.AiProviderType
 import com.example.data.prefs.AppSettings
 import com.example.ui.components.SectionCard
+import com.example.ui.components.TactileTooltip
 import com.example.ui.components.incomeColor
+import com.example.ui.components.rememberShakeController
+import com.example.ui.components.rubberBandOverscroll
+import com.example.ui.components.shakeOnError
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.viewmodel.LibreSaveViewModel
 
@@ -79,6 +84,8 @@ internal fun CloudAiSubScreen(
     var customBaseUrl by remember(settings.customBaseUrl) { mutableStateOf(settings.customBaseUrl) }
     var customApiKey by remember(settings.customApiKey) { mutableStateOf(settings.customApiKey) }
     var customModelId by remember(settings.customModelId) { mutableStateOf(settings.customModelId) }
+    var customUrlError by remember { mutableStateOf(false) }
+    val customUrlShake = rememberShakeController()
 
     val chatGptModels = settings.cachedChatGptModels
     val geminiModels = settings.cachedGeminiModels
@@ -143,7 +150,10 @@ internal fun CloudAiSubScreen(
                     }
                     Spacer(Modifier.height(10.dp))
                     if (chatGptModels.isNotEmpty()) {
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.rubberBandOverscroll()
+                        ) {
                             items(chatGptModels, key = { it.id }) { option ->
                                 FilterChip(
                                     selected = settings.chatGptModelId == option.id,
@@ -221,7 +231,10 @@ internal fun CloudAiSubScreen(
                 )
                 if (geminiModels.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.rubberBandOverscroll()
+                    ) {
                         items(geminiModels, key = { it.id }) { m ->
                             FilterChip(
                                 selected = geminiModel == m.id,
@@ -286,7 +299,10 @@ internal fun CloudAiSubScreen(
                 )
                 if (groqModels.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.rubberBandOverscroll()
+                    ) {
                         items(groqModels, key = { it.id }) { m ->
                             FilterChip(
                                 selected = groqModel == m.id,
@@ -343,10 +359,20 @@ internal fun CloudAiSubScreen(
                 Spacer(Modifier.height(6.dp))
                 OutlinedTextField(
                     value = customBaseUrl,
-                    onValueChange = { customBaseUrl = it },
+                    onValueChange = {
+                        customBaseUrl = it
+                        customUrlError = false
+                    },
                     label = { Text("Base URL") },
+                    isError = customUrlError,
+                    supportingText = if (customUrlError) {
+                        { Text("Enter a valid https:// base URL") }
+                    } else null,
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("custom_provider_url")
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .shakeOnError(customUrlShake)
+                        .testTag("custom_provider_url")
                 )
                 Spacer(Modifier.height(6.dp))
                 OutlinedTextField(
@@ -367,7 +393,10 @@ internal fun CloudAiSubScreen(
                 )
                 if (customModels.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.rubberBandOverscroll()
+                    ) {
                         items(customModels, key = { it.id }) { m ->
                             FilterChip(
                                 selected = customModelId == m.id,
@@ -395,6 +424,12 @@ internal fun CloudAiSubScreen(
                     }
                     FilledTonalButton(
                         onClick = {
+                            if (customBaseUrl.isBlank()) {
+                                customUrlError = true
+                                customUrlShake.shake()
+                                return@FilledTonalButton
+                            }
+                            customUrlError = false
                             viewModel.updateSettings {
                                 it.copy(
                                     customProviderName = customName.trim().ifBlank { "Custom Provider" },
@@ -418,7 +453,8 @@ internal fun OnDeviceModelsSubScreen(
     settings: AppSettings,
     localModels: List<LocalModelEntity>,
     engineState: LocalEngineState,
-    viewModel: LibreSaveViewModel
+    viewModel: LibreSaveViewModel,
+    onOpenCloudAi: () -> Unit = {}
 ) {
     val activeDownloads by viewModel.activeDownloads.collectAsStateWithLifecycle()
 
@@ -436,6 +472,45 @@ internal fun OnDeviceModelsSubScreen(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (!viewModel.is64BitDevice) {
+            item(key = "arm32_unsupported_banner") {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Filled.WarningAmber,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "64-bit ARM64 required for On-Device AI",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                        Text(
+                            text = "This device runs a 32-bit ABI without native arm64-v8a support. Use Cloud AI (ChatGPT, Gemini, Groq, or Custom) instead.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Button(
+                            onClick = onOpenCloudAi,
+                            modifier = Modifier.testTag("open_cloud_ai_fallback_btn")
+                        ) { Text("Open Cloud AI & ChatGPT") }
+                    }
+                }
+            }
+        }
+
         items(localModels, key = { it.id }) { model ->
             val live = activeDownloads[model.id]
             val isDownloaded = model.status == ModelDownloadStatus.READY && model.localFilePath.isNotBlank() && live == null
@@ -458,17 +533,21 @@ internal fun OnDeviceModelsSubScreen(
                     }
                     if (isDownloaded) {
                         val sizeMb = (model.fileSizeBytes / (1024L * 1024L)).coerceAtLeast(1L)
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer
+                        TactileTooltip(
+                            text = "Loaded lazily in Agent and automatically unloaded after ${settings.localIdleUnloadSeconds}s idle or leaving the app."
                         ) {
-                            Text(
-                                text = if (isLive) "LIVE" else "$sizeMb MB",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = MonoFontFamily,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer
+                            ) {
+                                Text(
+                                    text = if (isLive) "LIVE" else "$sizeMb MB",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = MonoFontFamily,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -544,6 +623,7 @@ internal fun OnDeviceModelsSubScreen(
                     else -> {
                         Button(
                             onClick = { viewModel.downloadLocalModel(model) },
+                            enabled = viewModel.is64BitDevice,
                             modifier = Modifier.fillMaxWidth().testTag("download_local_${model.id}")
                         ) {
                             Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -559,6 +639,7 @@ internal fun OnDeviceModelsSubScreen(
         item(key = "import_gguf_btn_card") {
             OutlinedButton(
                 onClick = { ggufPicker.launch(arrayOf("*/*")) },
+                enabled = viewModel.is64BitDevice,
                 modifier = Modifier.fillMaxWidth().height(50.dp).testTag("import_gguf_file_btn")
             ) {
                 Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))

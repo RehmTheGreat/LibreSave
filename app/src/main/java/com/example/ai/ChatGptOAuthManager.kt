@@ -53,6 +53,26 @@ class ChatGptOAuthManager(private val settingsRepo: AppSettingsRepository) {
         const val REDIRECT_URI = "http://localhost:$LOOPBACK_PORT/auth/callback"
         const val SCOPES = "openid profile email offline_access"
         private const val LISTEN_TIMEOUT_MS = 180_000
+
+        fun decodeJwtPayload(jwt: String): JSONObject? {
+            val parts = jwt.split(".")
+            if (parts.size < 2) return null
+            return runCatching {
+                val decoded = String(Base64.decode(parts[1], Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING))
+                JSONObject(decoded)
+            }.getOrNull()
+        }
+
+        fun isAccessTokenExpiringSoon(
+            jwt: String,
+            bufferSeconds: Long = 60L,
+            nowEpochSeconds: Long = System.currentTimeMillis() / 1000L
+        ): Boolean {
+            val payload = decodeJwtPayload(jwt) ?: return false
+            val exp = payload.optLong("exp", 0L)
+            if (exp <= 0L) return false
+            return (exp - nowEpochSeconds) <= bufferSeconds
+        }
     }
 
     /**
@@ -318,14 +338,10 @@ class ChatGptOAuthManager(private val settingsRepo: AppSettingsRepository) {
         return accountId to label
     }
 
-    private fun decodeJwtPayload(jwt: String): JSONObject? {
-        val parts = jwt.split(".")
-        if (parts.size < 2) return null
-        return runCatching {
-            val decoded = String(Base64.decode(parts[1], Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING))
-            JSONObject(decoded)
-        }.getOrNull()
-    }
+    private fun decodeJwtPayload(jwt: String): JSONObject? = Companion.decodeJwtPayload(jwt)
+
+    fun isAccessTokenExpiringSoon(jwt: String, bufferSeconds: Long = 60L): Boolean =
+        Companion.isAccessTokenExpiringSoon(jwt, bufferSeconds)
 
     private fun generateRandomUrlSafe(byteCount: Int): String {
         val bytes = ByteArray(byteCount)

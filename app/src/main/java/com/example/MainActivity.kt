@@ -36,8 +36,10 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -54,6 +56,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.notifications.LibreSaveNotificationCenter
 import com.example.ui.screens.AgentScreen
 import com.example.ui.screens.ImportSyncScreen
 import com.example.ui.screens.LedgerScreen
@@ -62,6 +65,7 @@ import com.example.ui.theme.LibreSaveTheme
 import com.example.ui.viewmodel.LibreSaveViewModel
 import com.example.updater.AppUpdateManager
 import com.example.updater.AppUpdateState
+import kotlinx.coroutines.withTimeoutOrNull
 
 private data class NavTab(
     val label: String,
@@ -70,10 +74,17 @@ private data class NavTab(
     val testTag: String
 )
 
+private enum class LaunchDestination {
+    LEDGER,
+    SUBS,
+    UPDATES,
+    ACCOUNT
+}
+
 class MainActivity : ComponentActivity() {
 
     private val viewModel: LibreSaveViewModel by viewModels()
-    private val openUpdatesSignal = mutableStateOf(false)
+    private val launchDestination = mutableStateOf<LaunchDestination?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -86,12 +97,13 @@ class MainActivity : ComponentActivity() {
                 themeMode = settings.themeMode,
                 useDynamicColor = settings.useDynamicColor,
                 amoledBlack = settings.amoledBlack,
-                accentPalette = settings.accentPalette
+                accentPalette = settings.accentPalette,
+                appFontScale = settings.appFontScale
             ) {
                 LibreSaveRoot(
                     viewModel = viewModel,
-                    openUpdatesSignal = openUpdatesSignal.value,
-                    onOpenUpdatesHandled = { openUpdatesSignal.value = false }
+                    launchDestination = launchDestination.value,
+                    onLaunchDestinationHandled = { launchDestination.value = null }
                 )
             }
         }
@@ -104,9 +116,26 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleLaunchIntent(intent: Intent?) {
-        if (intent?.getBooleanExtra(AppUpdateManager.EXTRA_OPEN_UPDATES, false) == true) {
-            openUpdatesSignal.value = true
-            intent.removeExtra(AppUpdateManager.EXTRA_OPEN_UPDATES)
+        if (intent == null) return
+        when {
+            intent.getBooleanExtra(LibreSaveNotificationCenter.EXTRA_OPEN_SUBS, false) -> {
+                launchDestination.value = LaunchDestination.SUBS
+                intent.removeExtra(LibreSaveNotificationCenter.EXTRA_OPEN_SUBS)
+            }
+            intent.getBooleanExtra(LibreSaveNotificationCenter.EXTRA_OPEN_LEDGER, false) -> {
+                launchDestination.value = LaunchDestination.LEDGER
+                intent.removeExtra(LibreSaveNotificationCenter.EXTRA_OPEN_LEDGER)
+            }
+            intent.getBooleanExtra(AppUpdateManager.EXTRA_OPEN_UPDATES, false) ||
+                intent.getBooleanExtra(LibreSaveNotificationCenter.EXTRA_OPEN_UPDATES, false) -> {
+                launchDestination.value = LaunchDestination.UPDATES
+                intent.removeExtra(AppUpdateManager.EXTRA_OPEN_UPDATES)
+                intent.removeExtra(LibreSaveNotificationCenter.EXTRA_OPEN_UPDATES)
+            }
+            intent.getBooleanExtra(LibreSaveNotificationCenter.EXTRA_OPEN_ACCOUNT, false) -> {
+                launchDestination.value = LaunchDestination.ACCOUNT
+                intent.removeExtra(LibreSaveNotificationCenter.EXTRA_OPEN_ACCOUNT)
+            }
         }
     }
 
@@ -119,8 +148,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun LibreSaveRoot(
     viewModel: LibreSaveViewModel,
-    openUpdatesSignal: Boolean,
-    onOpenUpdatesHandled: () -> Unit
+    launchDestination: LaunchDestination?,
+    onLaunchDestinationHandled: () -> Unit
 ) {
     val tabs = remember {
         listOf(
@@ -133,8 +162,11 @@ private fun LibreSaveRoot(
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var openUpdatesInSettings by rememberSaveable { mutableStateOf(false) }
+    var openAccountInSettings by rememberSaveable { mutableStateOf(false) }
     val syncState by viewModel.syncState.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val hasUrgentSubs by viewModel.hasUrgentSubs.collectAsStateWithLifecycle()
+    val lastDeletedTx by viewModel.lastDeletedTransaction.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
     val hasUpdateBadge = updateState is AppUpdateState.UpdateAvailable ||
@@ -144,11 +176,29 @@ private fun LibreSaveRoot(
         viewModel.checkForUpdates(manual = false)
     }
 
-    LaunchedEffect(openUpdatesSignal) {
-        if (openUpdatesSignal) {
-            selectedTab = 3
-            openUpdatesInSettings = true
-            onOpenUpdatesHandled()
+    LaunchedEffect(launchDestination) {
+        when (launchDestination) {
+            LaunchDestination.LEDGER -> {
+                selectedTab = 0
+                viewModel.setLedgerTab(0)
+                onLaunchDestinationHandled()
+            }
+            LaunchDestination.SUBS -> {
+                selectedTab = 0
+                viewModel.setLedgerTab(2)
+                onLaunchDestinationHandled()
+            }
+            LaunchDestination.UPDATES -> {
+                selectedTab = 3
+                openUpdatesInSettings = true
+                onLaunchDestinationHandled()
+            }
+            LaunchDestination.ACCOUNT -> {
+                selectedTab = 3
+                openAccountInSettings = true
+                onLaunchDestinationHandled()
+            }
+            null -> Unit
         }
     }
 
@@ -165,6 +215,24 @@ private fun LibreSaveRoot(
         if (!msg.isNullOrBlank() && !syncState.isBusy) {
             snackbarHostState.showSnackbar(msg)
             viewModel.clearSyncBanner()
+        }
+    }
+
+    LaunchedEffect(lastDeletedTx?.id) {
+        val deleted = lastDeletedTx ?: return@LaunchedEffect
+        val result = withTimeoutOrNull(5_000L) {
+            snackbarHostState.showSnackbar(
+                message = "Deleted '${deleted.merchant}'",
+                actionLabel = "Undo",
+                withDismissAction = true,
+                duration = SnackbarDuration.Indefinite
+            )
+        }
+        if (result == SnackbarResult.ActionPerformed) {
+            viewModel.undoDeleteTransaction()
+        } else {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            viewModel.clearLastDeletedTransaction()
         }
     }
 
@@ -194,7 +262,7 @@ private fun LibreSaveRoot(
                                     NavTabIcon(
                                         tab = tab,
                                         selected = selectedTab == index,
-                                        showDot = index == 3 && hasUpdateBadge
+                                        showDot = (index == 0 && hasUrgentSubs) || (index == 3 && hasUpdateBadge)
                                     )
                                 },
                                 label = { Text(tab.label) },
@@ -213,6 +281,8 @@ private fun LibreSaveRoot(
                             viewModel = viewModel,
                             openUpdatesInSettings = openUpdatesInSettings,
                             onUpdatesOpened = { openUpdatesInSettings = false },
+                            openAccountInSettings = openAccountInSettings,
+                            onAccountOpened = { openAccountInSettings = false },
                             onSwitchTab = { selectedTab = it },
                             modifier = Modifier.widthIn(max = 760.dp)
                         )
@@ -238,7 +308,7 @@ private fun LibreSaveRoot(
                                         NavTabIcon(
                                             tab = tab,
                                             selected = selectedTab == index,
-                                            showDot = index == 3 && hasUpdateBadge
+                                            showDot = (index == 0 && hasUrgentSubs) || (index == 3 && hasUpdateBadge)
                                         )
                                     },
                                     label = { Text(tab.label) },
@@ -254,6 +324,8 @@ private fun LibreSaveRoot(
                     viewModel = viewModel,
                     openUpdatesInSettings = openUpdatesInSettings,
                     onUpdatesOpened = { openUpdatesInSettings = false },
+                    openAccountInSettings = openAccountInSettings,
+                    onAccountOpened = { openAccountInSettings = false },
                     onSwitchTab = { selectedTab = it },
                     modifier = Modifier
                         .padding(innerPadding)
@@ -291,6 +363,8 @@ private fun TabContent(
     viewModel: LibreSaveViewModel,
     openUpdatesInSettings: Boolean,
     onUpdatesOpened: () -> Unit,
+    openAccountInSettings: Boolean,
+    onAccountOpened: () -> Unit,
     onSwitchTab: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -314,6 +388,8 @@ private fun TabContent(
             viewModel = viewModel,
             openUpdatesRequest = openUpdatesInSettings,
             onUpdatesRequestHandled = onUpdatesOpened,
+            openAccountRequest = openAccountInSettings,
+            onAccountRequestHandled = onAccountOpened,
             modifier = modifier
         )
     }

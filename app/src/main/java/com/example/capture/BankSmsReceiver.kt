@@ -98,7 +98,8 @@ object HistoricalSmsScanner {
                             sourceOrigin = sender,
                             title = sender,
                             body = body,
-                            timestampMillis = date
+                            timestampMillis = date,
+                            isLiveCapture = false
                         )
                         when (res.status) {
                             "IMPORTED" -> imported++

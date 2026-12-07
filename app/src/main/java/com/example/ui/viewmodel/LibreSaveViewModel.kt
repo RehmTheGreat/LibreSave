@@ -19,6 +19,9 @@ import com.example.data.model.IgnoredAlertRuleEntity
 import com.example.data.model.LocalModelEntity
 import com.example.data.model.MerchantRuleEntity
 import com.example.data.model.RawAlertEntity
+import com.example.data.model.SubscriptionCycle
+import com.example.data.model.SubscriptionEntity
+import com.example.data.model.SubscriptionStatus
 import com.example.data.model.TransactionEntity
 import com.example.data.model.TxSource
 import com.example.data.model.TxType
@@ -26,6 +29,10 @@ import com.example.data.prefs.AccentPalette
 import com.example.data.prefs.AiProviderType
 import com.example.data.prefs.AppSettings
 import com.example.data.prefs.ThemeMode
+import com.example.data.repository.DetectedSubscriptionCandidate
+import com.example.data.repository.SubscriptionDetector
+import com.example.notifications.SubscriptionReminderWorker
+import com.example.parser.PdfExtractOutcome
 import com.example.parser.StagedTransaction
 import com.example.parser.StatementParser
 import com.example.updater.AppUpdateState
@@ -38,6 +45,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -80,7 +88,14 @@ data class LedgerDerivedState(
 data class ImportFileReport(
     val fileName: String,
     val parsedRows: Int,
-    val method: String // "Deterministic", "AI Safeguard", "Needs AI Setup", "Failed"
+    val method: String // "Deterministic", "AI Safeguard", "Needs AI Setup", "Password Needed", "Failed"
+)
+
+data class PendingPasswordPdf(
+    val uri: Uri,
+    val fileName: String,
+    val wrongPassword: Boolean = false,
+    val apiSupported: Boolean = true
 )
 
 data class ImportWizardState(
@@ -91,13 +106,19 @@ data class ImportWizardState(
     val filesNeedingAiSetup: List<String> = emptyList(),
     val stagedRows: List<StagedTransaction> = emptyList(),
     val clarificationQueue: List<ClarificationGroup> = emptyList(),
-    val lastCommitSummary: String? = null
+    val lastCommitSummary: String? = null,
+    val pendingPasswordPdf: PendingPasswordPdf? = null
 )
 
 data class AgentUiState(
     val isStreaming: Boolean = false,
     val streamingBuffer: String = "",
     val errorMessage: String? = null
+)
+
+data class EditRevertPreview(
+    val removedMessagesCount: Int,
+    val appliedActionSummaries: List<String>
 )
 
 data class SyncBannerState(
@@ -119,6 +140,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     private val modelCatalogFetcher = app.modelCatalogFetcher
     private val alertIngestion = app.alertIngestionManager
     private val appUpdateManager = app.appUpdateManager
+    private val notificationCenter = app.notificationCenter
 
     val settings: StateFlow<AppSettings> = settingsRepo.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
@@ -147,14 +169,41 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     val localModels: StateFlow<List<LocalModelEntity>> = repository.localModelsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val subscriptions: StateFlow<List<SubscriptionEntity>> = repository.subscriptionsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val detectedSubscriptions: StateFlow<List<DetectedSubscriptionCandidate>> = combine(
+        transactions,
+        subscriptions,
+        settings
+    ) { txs, subs, s ->
+        SubscriptionDetector.detectCandidates(
+            transactions = txs,
+            existingSubscriptions = subs,
+            dismissedPatterns = s.dismissedSubPatterns
+        )
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val hasUrgentSubs: StateFlow<Boolean> = subscriptions.map { list ->
+        val now = System.currentTimeMillis()
+        list.any { sub ->
+            sub.status == SubscriptionStatus.ACTIVE && sub.daysUntilTarget(now) <= 3
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
     val localEngineState: StateFlow<LocalEngineState> = localModelManager.engineState
     val activeDownloads: StateFlow<Map<String, ModelDownloadLiveState>> = localModelManager.activeDownloads
     val updateState: StateFlow<AppUpdateState> = appUpdateManager.state
 
+    val is64BitDevice: Boolean
+        get() = localModelManager.is64BitDevice()
+
     private val nowCal = Calendar.getInstance()
     private val _selectedYearMonth = MutableStateFlow(nowCal.get(Calendar.YEAR) to nowCal.get(Calendar.MONTH))
 
-    private val _ledgerTab = MutableStateFlow(0) // 0 = Spending & Income, 1 = Non-Expenses & Transfers
+    private val _ledgerTab = MutableStateFlow(0) // 0 = Spending, 1 = Transfers, 2 = Subs
     val ledgerTab: StateFlow<Int> = _ledgerTab.asStateFlow()
 
     private val _selectedCategoryFilter = MutableStateFlow<String?>(null)
@@ -178,8 +227,12 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     private val _fetchingModelsFor = MutableStateFlow<AiProviderType?>(null)
     val fetchingModelsFor: StateFlow<AiProviderType?> = _fetchingModelsFor.asStateFlow()
 
+    private val _lastDeletedTransaction = MutableStateFlow<TransactionEntity?>(null)
+    val lastDeletedTransaction: StateFlow<TransactionEntity?> = _lastDeletedTransaction.asStateFlow()
+
     private var codexLoginJob: Job? = null
     private var updateDownloadJob: Job? = null
+    private var activeAgentJob: Job? = null
 
     val currentVersionName: String
         get() = appUpdateManager.currentVersionName()
@@ -376,7 +429,8 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         categoryId: String,
         note: String,
         timestampMillis: Long,
-        saveAsRule: Boolean = false
+        saveAsRule: Boolean = false,
+        alwaysAsk: Boolean = false
     ) {
         if (amountMajor <= 0.0) return
         viewModelScope.launch {
@@ -396,15 +450,25 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                             needsReview = false
                         )
                     )
-                    if (saveAsRule) {
-                        val pattern = existing.rawDescription.ifBlank { cleanMerchant }
+                    val pattern = existing.rawDescription.ifBlank { cleanMerchant }
+                    if (alwaysAsk) {
+                        repository.markContactVariablePurpose(
+                            rawPattern = pattern,
+                            displayMerchant = cleanMerchant,
+                            explanation = "Marked Always Ask in transaction editor",
+                            createdFrom = "MANUAL_EDIT",
+                            markExistingNeedsReview = false
+                        )
+                    } else if (saveAsRule) {
+                        val rawDir = if (type == TxType.INCOME) "CREDIT" else "DEBIT"
                         repository.saveMerchantRuleAndApply(
                             rawPattern = pattern,
                             displayMerchant = cleanMerchant,
                             categoryId = categoryId,
                             targetTxType = type,
                             explanation = "Learned from manual edit",
-                            createdFrom = "MANUAL_EDIT"
+                            createdFrom = "MANUAL_EDIT",
+                            directionFilter = rawDir
                         )
                     }
                 }
@@ -419,14 +483,142 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                     source = TxSource.MANUAL
                 )
             }
+            if (type == TxType.EXPENSE) {
+                alertIngestion.evaluateMonthlyCapAlert()
+            }
+            maybeAutoBackup()
+        }
+    }
+
+    fun quickClassifyTransaction(tx: TransactionEntity, type: String, categoryId: String) {
+        viewModelScope.launch {
+            repository.updateTransaction(
+                tx.copy(type = type, categoryId = categoryId, needsReview = false)
+            )
+            if (type == TxType.EXPENSE) {
+                alertIngestion.evaluateMonthlyCapAlert()
+            }
             maybeAutoBackup()
         }
     }
 
     fun deleteTransaction(id: Long) {
         viewModelScope.launch {
+            val existing = repository.getTransactionById(id)
+            if (existing != null) {
+                _lastDeletedTransaction.value = existing
+            }
             repository.deleteTransaction(id)
             maybeAutoBackup()
+        }
+    }
+
+    fun undoDeleteTransaction() {
+        val snapshot = _lastDeletedTransaction.value ?: return
+        _lastDeletedTransaction.value = null
+        viewModelScope.launch {
+            repository.reinsertTransaction(snapshot)
+            maybeAutoBackup()
+        }
+    }
+
+    fun clearLastDeletedTransaction() {
+        _lastDeletedTransaction.value = null
+    }
+
+    // --- Subscriptions & Free Trials ---
+
+    fun saveSubscription(
+        existingId: Long?,
+        name: String,
+        amountMajor: Double,
+        billingCycle: String,
+        customCycleDays: Int,
+        isFreeTrial: Boolean,
+        trialEndMillis: Long?,
+        nextBillingMillis: Long,
+        remindDaysBefore: Int,
+        cancelUrl: String,
+        notes: String
+    ) {
+        val cleanName = name.trim()
+        if (cleanName.isBlank()) return
+        viewModelScope.launch {
+            val existing = if (existingId != null && existingId > 0L) repository.getSubscriptionById(existingId) else null
+            val entity = SubscriptionEntity(
+                id = existing?.id ?: 0L,
+                name = cleanName,
+                amountMinor = (amountMajor.coerceAtLeast(0.0) * 100.0).roundToLong(),
+                billingCycle = billingCycle,
+                customCycleDays = customCycleDays.coerceIn(1, 365),
+                isFreeTrial = isFreeTrial,
+                trialEndMillis = if (isFreeTrial) (trialEndMillis ?: nextBillingMillis) else null,
+                nextBillingMillis = nextBillingMillis,
+                remindDaysBefore = remindDaysBefore.coerceIn(0, 30),
+                status = existing?.status ?: SubscriptionStatus.ACTIVE,
+                categoryId = existing?.categoryId ?: "subscriptions",
+                cancelUrl = cancelUrl.trim(),
+                notes = notes.trim(),
+                autoDetected = existing?.autoDetected ?: false,
+                lastNotifiedCycleMillis = 0L,
+                createdAt = existing?.createdAt ?: System.currentTimeMillis()
+            )
+            repository.upsertSubscription(entity)
+            SubscriptionReminderWorker.runImmediateCheck(app)
+            maybeAutoBackup()
+        }
+    }
+
+    fun toggleSubscriptionStatus(sub: SubscriptionEntity) {
+        viewModelScope.launch {
+            val nextStatus = when (sub.status) {
+                SubscriptionStatus.ACTIVE -> SubscriptionStatus.PAUSED
+                else -> SubscriptionStatus.ACTIVE
+            }
+            repository.updateSubscriptionStatus(sub.id, nextStatus)
+            SubscriptionReminderWorker.runImmediateCheck(app)
+            maybeAutoBackup()
+        }
+    }
+
+    fun cancelSubscription(sub: SubscriptionEntity) {
+        viewModelScope.launch {
+            repository.updateSubscriptionStatus(sub.id, SubscriptionStatus.CANCELLED)
+            _syncState.value = SyncBannerState(message = "Marked ${sub.name} as Cancelled.")
+            maybeAutoBackup()
+        }
+    }
+
+    fun deleteSubscription(id: Long) {
+        viewModelScope.launch {
+            repository.deleteSubscription(id)
+            maybeAutoBackup()
+        }
+    }
+
+    fun trackDetectedSubscription(candidate: DetectedSubscriptionCandidate) {
+        viewModelScope.launch {
+            repository.upsertSubscription(
+                SubscriptionEntity(
+                    name = candidate.displayName,
+                    amountMinor = candidate.estimatedAmountMinor,
+                    billingCycle = candidate.billingCycle,
+                    nextBillingMillis = candidate.nextBillingMillis,
+                    remindDaysBefore = 2,
+                    status = SubscriptionStatus.ACTIVE,
+                    categoryId = "subscriptions",
+                    autoDetected = true
+                )
+            )
+            _syncState.value = SyncBannerState(message = "Now tracking ${candidate.displayName}.")
+            SubscriptionReminderWorker.runImmediateCheck(app)
+            maybeAutoBackup()
+        }
+    }
+
+    fun dismissDetectedSubscription(candidate: DetectedSubscriptionCandidate) {
+        updateSettings { s ->
+            s.copy(dismissedSubPatterns = s.dismissedSubPatterns + candidate.patternKey)
         }
     }
 
@@ -483,7 +675,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    // --- Multi-File Statement Import (CSV / PDF) + AI Safeguard + Clarification ---
+    // --- Multi-File Statement Import (CSV / PDF + Password Unlock) + AI Safeguard + Splittable Clarification ---
 
     fun importCsvStatements(uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -514,7 +706,6 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                         allRows.addAll(outcome.rows)
                         reports.add(ImportFileReport(outcome.fileName, outcome.rows.size, "Deterministic"))
                     } else if (usableAi != null) {
-                        // AI Safeguard fallback for unconventional CSV formats
                         _importState.update {
                             it.copy(statusText = "Deterministic parse missed ${outcome.fileName} — running AI safeguard...")
                         }
@@ -536,7 +727,6 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                             reports.add(ImportFileReport(outcome.fileName, 0, "Failed"))
                         }
                     } else {
-                        // No AI configured: explicitly ask the user to add an AI provider
                         needingAiSetup.add(outcome.fileName)
                         reports.add(ImportFileReport(outcome.fileName, 0, "Needs AI Setup"))
                     }
@@ -545,7 +735,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
 
             if (allRows.isEmpty()) {
                 val errText = when {
-                    needingAiSetup.isNotEmpty() -> null // Handled by dedicated AI Safeguard prompt card
+                    needingAiSetup.isNotEmpty() -> null
                     errors.isNotEmpty() -> errors.joinToString("\n")
                     else -> "No valid transaction rows found in the selected CSV file(s)."
                 }
@@ -570,13 +760,17 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun importPdfStatements(uris: List<Uri>) {
+    fun importPdfStatements(uris: List<Uri>, password: String? = null) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
-            _importState.value = ImportWizardState(
-                isProcessing = true,
-                statusText = "Extracting ${uris.size} PDF file${if (uris.size == 1) "" else "s"}..."
-            )
+            _importState.update {
+                it.copy(
+                    isProcessing = true,
+                    statusText = "Extracting ${uris.size} PDF file${if (uris.size == 1) "" else "s"}...",
+                    errorText = null,
+                    pendingPasswordPdf = null
+                )
+            }
             val currentSettings = settingsRepo.getSettingsOnce()
             val usableAi = aiRouter.resolveUsableSettings(currentSettings)
 
@@ -584,45 +778,71 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
             val reports = mutableListOf<ImportFileReport>()
             val needingAiSetup = mutableListOf<String>()
             val errors = mutableListOf<String>()
+            var pendingPw: PendingPasswordPdf? = null
 
             uris.forEachIndexed { idx, uri ->
                 _importState.update {
                     it.copy(statusText = "Reading PDF ${idx + 1} of ${uris.size}...")
                 }
-                val extracted = StatementParser.extractPdfUri(app, uri)
+                val extracted = StatementParser.extractPdfUriWithOutcome(app, uri, password = password)
                 extracted.onFailure { err ->
                     errors.add(err.localizedMessage ?: "Failed to read PDF #${idx + 1}")
                     reports.add(ImportFileReport("PDF #${idx + 1}", 0, "Failed"))
-                }.onSuccess { pdf ->
-                    if (pdf.heuristicRows.isNotEmpty()) {
-                        allRows.addAll(pdf.heuristicRows)
-                        reports.add(ImportFileReport(pdf.fileName, pdf.heuristicRows.size, "Deterministic"))
-                    } else if (usableAi != null) {
-                        _importState.update {
-                            it.copy(statusText = "Using AI to extract ${pdf.fileName}...")
+                }.onSuccess { outcome ->
+                    when (outcome) {
+                        is PdfExtractOutcome.NeedsPassword -> {
+                            pendingPw = PendingPasswordPdf(
+                                uri = uri,
+                                fileName = outcome.fileName,
+                                wrongPassword = outcome.wrongPassword,
+                                apiSupported = outcome.apiSupported
+                            )
+                            reports.add(ImportFileReport(outcome.fileName, 0, "Password Needed"))
                         }
-                        val aiRes = agentEngine.extractTransactionsFromPdfWithAi(
-                            extractedText = pdf.extractedText,
-                            pageJpegs = pdf.renderedPageJpegs,
-                            settings = usableAi
-                        )
-                        aiRes.onSuccess { rows ->
-                            if (rows.isNotEmpty()) {
-                                allRows.addAll(rows)
-                                reports.add(ImportFileReport(pdf.fileName, rows.size, "AI Safeguard"))
+                        is PdfExtractOutcome.Success -> {
+                            val pdf = outcome.result
+                            if (pdf.heuristicRows.isNotEmpty()) {
+                                allRows.addAll(pdf.heuristicRows)
+                                reports.add(ImportFileReport(pdf.fileName, pdf.heuristicRows.size, "Deterministic"))
+                            } else if (usableAi != null) {
+                                _importState.update {
+                                    it.copy(statusText = "Using AI to extract ${pdf.fileName}...")
+                                }
+                                val aiRes = agentEngine.extractTransactionsFromPdfWithAi(
+                                    extractedText = pdf.extractedText,
+                                    pageJpegs = pdf.renderedPageJpegs,
+                                    settings = usableAi
+                                )
+                                aiRes.onSuccess { rows ->
+                                    if (rows.isNotEmpty()) {
+                                        allRows.addAll(rows)
+                                        reports.add(ImportFileReport(pdf.fileName, rows.size, "AI Safeguard"))
+                                    } else {
+                                        errors.add("${pdf.fileName}: No transactions extracted.")
+                                        reports.add(ImportFileReport(pdf.fileName, 0, "Failed"))
+                                    }
+                                }.onFailure { err ->
+                                    errors.add("${pdf.fileName}: ${err.localizedMessage}")
+                                    reports.add(ImportFileReport(pdf.fileName, 0, "Failed"))
+                                }
                             } else {
-                                errors.add("${pdf.fileName}: No transactions extracted.")
-                                reports.add(ImportFileReport(pdf.fileName, 0, "Failed"))
+                                needingAiSetup.add(pdf.fileName)
+                                reports.add(ImportFileReport(pdf.fileName, 0, "Needs AI Setup"))
                             }
-                        }.onFailure { err ->
-                            errors.add("${pdf.fileName}: ${err.localizedMessage}")
-                            reports.add(ImportFileReport(pdf.fileName, 0, "Failed"))
                         }
-                    } else {
-                        needingAiSetup.add(pdf.fileName)
-                        reports.add(ImportFileReport(pdf.fileName, 0, "Needs AI Setup"))
                     }
                 }
+            }
+
+            if (pendingPw != null && allRows.isEmpty()) {
+                _importState.value = ImportWizardState(
+                    isProcessing = false,
+                    statusText = "${pendingPw!!.fileName} requires a password to unlock.",
+                    fileReports = reports,
+                    filesNeedingAiSetup = needingAiSetup,
+                    pendingPasswordPdf = pendingPw
+                )
+                return@launch
             }
 
             if (allRows.isEmpty()) {
@@ -646,7 +866,19 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                 filesNeedingAiSetup = needingAiSetup,
                 warningText = errors.takeIf { it.isNotEmpty() }?.joinToString("\n")
             )
+            if (pendingPw != null) {
+                _importState.update { it.copy(pendingPasswordPdf = pendingPw) }
+            }
         }
+    }
+
+    fun submitPdfPassword(password: String) {
+        val pending = _importState.value.pendingPasswordPdf ?: return
+        importPdfStatements(listOf(pending.uri), password = password)
+    }
+
+    fun cancelPdfPasswordPrompt() {
+        _importState.update { it.copy(pendingPasswordPdf = null) }
     }
 
     private suspend fun runAiClassificationOnStaged(
@@ -679,27 +911,38 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         displayMerchant: String,
         txType: String,
         categoryId: String,
-        userExplanation: String
+        userExplanation: String,
+        rememberRule: Boolean = true
     ) {
         viewModelScope.launch {
             val cleanMerchant = displayMerchant.trim().ifBlank { group.sampleMerchant }
-            repository.saveMerchantRuleAndApply(
-                rawPattern = group.patternKey,
-                displayMerchant = cleanMerchant,
-                categoryId = categoryId,
-                targetTxType = txType,
-                explanation = userExplanation,
-                createdFrom = "AI_CLARIFY"
-            )
-            if (userExplanation.isNotBlank()) {
-                repository.addClassificationMemory(
-                    text = "$cleanMerchant -> $txType ($categoryId): ${userExplanation.trim()}",
-                    createdFrom = "AI_CLARIFY"
+            if (rememberRule) {
+                val rawDir = if (txType == TxType.INCOME) "CREDIT" else "DEBIT"
+                repository.saveMerchantRuleAndApply(
+                    rawPattern = group.patternKey,
+                    displayMerchant = cleanMerchant,
+                    categoryId = categoryId,
+                    targetTxType = txType,
+                    explanation = userExplanation,
+                    createdFrom = "AI_CLARIFY",
+                    directionFilter = rawDir
                 )
+                if (userExplanation.isNotBlank()) {
+                    repository.addClassificationMemory(
+                        text = "$cleanMerchant -> $txType ($categoryId): ${userExplanation.trim()}",
+                        createdFrom = "AI_CLARIFY"
+                    )
+                }
             }
+            val groupIds = group.rowTempIds.toSet()
             _importState.update { state ->
                 val updatedRows = state.stagedRows.map { row ->
-                    if (row.patternKey == group.patternKey) {
+                    val matchesGroup = if (groupIds.isNotEmpty()) {
+                        row.tempId in groupIds
+                    } else {
+                        row.patternKey == group.patternKey
+                    }
+                    if (matchesGroup) {
                         row.copy(
                             merchant = cleanMerchant,
                             type = txType,
@@ -713,9 +956,67 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                 state.copy(
                     stagedRows = updatedRows,
                     clarificationQueue = remainingQ,
-                    statusText = "Saved rule for \"$cleanMerchant\" ($txType)"
+                    statusText = if (rememberRule) {
+                        "Saved rule for \"$cleanMerchant\" ($txType)"
+                    } else {
+                        "Applied one-time classification to \"$cleanMerchant\""
+                    }
                 )
             }
+        }
+    }
+
+    fun markClarificationAlwaysAsk(group: ClarificationGroup, displayMerchant: String = group.sampleMerchant) {
+        viewModelScope.launch {
+            val cleanMerchant = displayMerchant.trim().ifBlank { group.sampleMerchant }
+            repository.markContactVariablePurpose(
+                rawPattern = group.patternKey,
+                displayMerchant = cleanMerchant,
+                explanation = "Mixed-purpose contact — ask each time",
+                createdFrom = "AI_CLARIFY",
+                markExistingNeedsReview = false
+            )
+            _importState.update { state ->
+                val updatedRows = state.stagedRows.map { row ->
+                    if (row.patternKey == group.patternKey) {
+                        row.copy(merchant = cleanMerchant)
+                    } else row
+                }
+                state.copy(
+                    stagedRows = updatedRows,
+                    statusText = "Marked \"$cleanMerchant\" as Always Ask — expand items to classify individually."
+                )
+            }
+        }
+    }
+
+    fun updateSingleStagedRow(
+        tempId: String,
+        merchant: String,
+        txType: String,
+        categoryId: String
+    ) {
+        _importState.update { state ->
+            val updatedRows = state.stagedRows.map { row ->
+                if (row.tempId == tempId) {
+                    row.copy(
+                        merchant = merchant.trim().ifBlank { row.merchant },
+                        type = txType,
+                        categoryId = categoryId,
+                        confidence = 1.0f,
+                        needsClarification = false
+                    )
+                } else row
+            }
+            val needsById = updatedRows.associate { it.tempId to it.needsClarification }
+            val updatedQueue = state.clarificationQueue.filter { grp ->
+                val ids = grp.rowTempIds
+                if (ids.isEmpty()) true else ids.any { needsById[it] == true }
+            }
+            state.copy(
+                stagedRows = updatedRows,
+                clarificationQueue = updatedQueue
+            )
         }
     }
 
@@ -748,6 +1049,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
             _importState.value = ImportWizardState(
                 lastCommitSummary = "Imported $inserted transaction(s) ($skipped duplicate(s) skipped)."
             )
+            alertIngestion.evaluateMonthlyCapAlert()
             maybeAutoBackup()
         }
     }
@@ -765,7 +1067,8 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                 sourceType = sourceType,
                 sourceOrigin = senderOrApp.ifBlank { if (sourceType == "SMS") "BANK-SMS" else "com.bank.app" },
                 title = senderOrApp.ifBlank { "Bank Alert" },
-                body = messageBody
+                body = messageBody,
+                isLiveCapture = true
             )
             _syncState.value = SyncBannerState(message = res.summary, isError = res.status == "IGNORED")
             maybeAutoBackup()
@@ -794,59 +1097,152 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch { repository.clearAlerts() }
     }
 
-    // --- AI Financial Agent ---
+    // --- AI Financial Agent (Streaming, Stop, Edit/Revert + Real Ledger Undo, Regenerate) ---
 
     fun sendAgentPrompt(userText: String) {
         val clean = userText.trim()
         if (clean.isEmpty() || _agentState.value.isStreaming) return
 
-        viewModelScope.launch {
-            _agentState.value = AgentUiState(isStreaming = true, streamingBuffer = "")
-            val historySnapshot = chatMessages.value.takeLast(12).map {
-                AiChatTurn(role = if (it.role == "USER") "user" else "assistant", content = it.content)
+        val historySnapshot = chatMessages.value.takeLast(12).map {
+            AiChatTurn(role = if (it.role == "USER") "user" else "assistant", content = it.content)
+        }
+
+        activeAgentJob?.cancel()
+        activeAgentJob = viewModelScope.launch {
+            repository.addChatMessage(ChatMessageEntity(role = "USER", content = clean))
+            runAgentGeneration(clean, historySnapshot)
+        }
+    }
+
+    private suspend fun runAgentGeneration(prompt: String, historySnapshot: List<AiChatTurn>) {
+        _agentState.value = AgentUiState(isStreaming = true, streamingBuffer = "")
+        try {
+            val s = settingsRepo.getSettingsOnce()
+            val systemPrompt = agentEngine.buildSystemContextPrompt(s)
+            val result = aiRouter.streamChat(
+                settings = s,
+                systemPrompt = systemPrompt,
+                history = historySnapshot,
+                userPrompt = prompt,
+                onToken = { delta ->
+                    _agentState.update { it.copy(streamingBuffer = it.streamingBuffer + delta) }
+                }
+            )
+            val (cleanReply, action) = agentEngine.extractProposedAction(result.text)
+            val actionJson = action?.let {
+                JSONObject().apply {
+                    put("actionType", it.actionType)
+                    put("summary", it.summary)
+                    put("payload", it.payload)
+                }.toString()
             }
             repository.addChatMessage(
-                ChatMessageEntity(role = "USER", content = clean)
+                ChatMessageEntity(
+                    role = "ASSISTANT",
+                    content = cleanReply.ifBlank { action?.summary ?: result.text },
+                    modelLabel = result.modelLabel,
+                    tokensPerSec = result.tokensPerSec,
+                    proposedActionJson = actionJson
+                )
             )
-
-            try {
-                val s = settingsRepo.getSettingsOnce()
-                val systemPrompt = agentEngine.buildSystemContextPrompt(s)
-                val result = aiRouter.streamChat(
-                    settings = s,
-                    systemPrompt = systemPrompt,
-                    history = historySnapshot,
-                    userPrompt = clean,
-                    onToken = { delta ->
-                        _agentState.update { it.copy(streamingBuffer = it.streamingBuffer + delta) }
-                    }
-                )
-                val (cleanReply, action) = agentEngine.extractProposedAction(result.text)
-                val actionJson = action?.let {
-                    JSONObject().apply {
-                        put("actionType", it.actionType)
-                        put("summary", it.summary)
-                        put("payload", it.payload)
-                    }.toString()
-                }
-                repository.addChatMessage(
-                    ChatMessageEntity(
-                        role = "ASSISTANT",
-                        content = cleanReply.ifBlank { action?.summary ?: result.text },
-                        modelLabel = result.modelLabel,
-                        tokensPerSec = result.tokensPerSec,
-                        proposedActionJson = actionJson
+            _agentState.value = AgentUiState()
+        } catch (e: CancellationException) {
+            val partial = _agentState.value.streamingBuffer.trim()
+            if (partial.isNotBlank()) {
+                val (cleanPartial, _) = agentEngine.extractProposedAction(partial)
+                if (cleanPartial.isNotBlank()) {
+                    repository.addChatMessage(
+                        ChatMessageEntity(
+                            role = "ASSISTANT",
+                            content = "$cleanPartial\n\n*(stopped)*",
+                            modelLabel = activeModelBadge(settings.value)
+                        )
                     )
-                )
-                _agentState.value = AgentUiState()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _agentState.value = AgentUiState(
-                    isStreaming = false,
-                    errorMessage = e.localizedMessage ?: "AI request failed. Check your provider in Settings."
-                )
+                }
             }
+            _agentState.value = AgentUiState()
+            throw e
+        } catch (e: Exception) {
+            _agentState.value = AgentUiState(
+                isStreaming = false,
+                errorMessage = e.localizedMessage ?: "AI request failed. Check your provider in Settings."
+            )
+        }
+    }
+
+    fun stopAgentGeneration() {
+        activeAgentJob?.cancel()
+        activeAgentJob = null
+        _agentState.update { it.copy(isStreaming = false) }
+    }
+
+    fun getEditRevertPreview(editedMessageId: Long): EditRevertPreview {
+        val subsequent = chatMessages.value.filter { it.id > editedMessageId }
+        val appliedSummaries = subsequent
+            .filter { it.actionApplied && !it.undoSnapshotJson.isNullOrBlank() }
+            .map { msg ->
+                runCatching {
+                    JSONObject(msg.proposedActionJson.orEmpty()).optString("summary", "Applied ledger change")
+                }.getOrDefault("Applied ledger change")
+            }
+        return EditRevertPreview(
+            removedMessagesCount = subsequent.size,
+            appliedActionSummaries = appliedSummaries
+        )
+    }
+
+    fun editAndRerunPrompt(
+        editedMessage: ChatMessageEntity,
+        newPrompt: String,
+        undoAppliedActions: Boolean
+    ) {
+        val clean = newPrompt.trim()
+        if (clean.isEmpty()) return
+        stopAgentGeneration()
+        activeAgentJob = viewModelScope.launch {
+            val affected = repository.getChatMessagesFromId(editedMessage.id)
+            var undoneCount = 0
+            if (undoAppliedActions) {
+                val toUndo = affected
+                    .filter { it.id > editedMessage.id && it.actionApplied && !it.undoSnapshotJson.isNullOrBlank() }
+                    .sortedByDescending { it.id }
+                for (msg in toUndo) {
+                    val snap = msg.undoSnapshotJson ?: continue
+                    agentEngine.undoExecutedAction(snap).onSuccess { undoneCount++ }
+                }
+            }
+            repository.deleteChatMessagesFromId(editedMessage.id)
+            if (undoneCount > 0) {
+                _syncState.value = SyncBannerState(message = "Reverted $undoneCount applied change(s) and re-running prompt.")
+                maybeAutoBackup()
+            }
+            val remainingBefore = chatMessages.value
+                .filter { it.id < editedMessage.id }
+                .takeLast(12)
+                .map { AiChatTurn(role = if (it.role == "USER") "user" else "assistant", content = it.content) }
+
+            repository.addChatMessage(ChatMessageEntity(role = "USER", content = clean))
+            runAgentGeneration(clean, remainingBefore)
+        }
+    }
+
+    fun regenerateLatestAssistantMessage() {
+        if (_agentState.value.isStreaming) return
+        val list = chatMessages.value
+        val lastAssistant = list.lastOrNull { it.role == "ASSISTANT" } ?: return
+        val promptUser = list.lastOrNull { it.role == "USER" && it.id < lastAssistant.id } ?: return
+
+        activeAgentJob?.cancel()
+        activeAgentJob = viewModelScope.launch {
+            if (lastAssistant.actionApplied && !lastAssistant.undoSnapshotJson.isNullOrBlank()) {
+                agentEngine.undoExecutedAction(lastAssistant.undoSnapshotJson)
+            }
+            repository.deleteChatMessagesFromId(lastAssistant.id)
+            val historyBefore = list
+                .filter { it.id < promptUser.id }
+                .takeLast(12)
+                .map { AiChatTurn(role = if (it.role == "USER") "user" else "assistant", content = it.content) }
+            runAgentGeneration(promptUser.content, historyBefore)
         }
     }
 
@@ -863,12 +1259,36 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
             }.getOrNull() ?: return@launch
 
             val res = agentEngine.executeProposedAction(parsed)
-            res.onSuccess { msg ->
+            res.onSuccess { execResult ->
                 repository.updateChatActionState(message.id, applied = true, dismissed = false)
-                _syncState.value = SyncBannerState(message = msg)
+                repository.updateChatUndoSnapshot(message.id, execResult.undoSnapshotJson)
+                _syncState.value = SyncBannerState(message = execResult.summary)
+                if (parsed.actionType == "ADD_SUBSCRIPTION" || parsed.actionType == "CANCEL_SUBSCRIPTION") {
+                    SubscriptionReminderWorker.runImmediateCheck(app)
+                }
+                if (parsed.actionType == "ADD_TRANSACTION") {
+                    alertIngestion.evaluateMonthlyCapAlert()
+                }
                 maybeAutoBackup()
             }.onFailure { err ->
                 _syncState.value = SyncBannerState(message = err.localizedMessage ?: "Action failed", isError = true)
+            }
+        }
+    }
+
+    fun undoAgentAction(message: ChatMessageEntity) {
+        val snapshot = message.undoSnapshotJson ?: return
+        viewModelScope.launch {
+            agentEngine.undoExecutedAction(snapshot).onSuccess { msg ->
+                repository.updateChatActionState(message.id, applied = false, dismissed = false)
+                repository.updateChatUndoSnapshot(message.id, null)
+                _syncState.value = SyncBannerState(message = "Undone: $msg")
+                maybeAutoBackup()
+            }.onFailure { err ->
+                _syncState.value = SyncBannerState(
+                    message = err.localizedMessage ?: "Could not undo action",
+                    isError = true
+                )
             }
         }
     }
@@ -880,10 +1300,11 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun clearChatHistory() {
+        stopAgentGeneration()
         viewModelScope.launch { repository.clearChat() }
     }
 
-    // --- Settings, Dynamic Model Fetching, 1-Tap Codex Auth & Native Local Models ---
+    // --- Settings, Typography, Notifications, Dynamic Model Fetching, 1-Tap Codex Auth & Local Models ---
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         viewModelScope.launch { settingsRepo.update(transform) }
@@ -894,6 +1315,17 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     fun setAmoledBlack(enabled: Boolean) = updateSettings { it.copy(amoledBlack = enabled) }
     fun setAccentPalette(palette: AccentPalette) = updateSettings { it.copy(accentPalette = palette) }
     fun setCompactMode(enabled: Boolean) = updateSettings { it.copy(compactMode = enabled) }
+
+    fun setShowMessageTimestamps(enabled: Boolean) = updateSettings { it.copy(showMessageTimestamps = enabled) }
+    fun setShowTokenSpeed(enabled: Boolean) = updateSettings { it.copy(showTokenSpeed = enabled) }
+    fun setAppFontScale(scale: Float) = updateSettings { it.copy(appFontScale = scale.coerceIn(0.85f, 1.35f)) }
+    fun setAgentFontSizeSp(sizeSp: Float) = updateSettings { it.copy(agentFontSizeSp = sizeSp.coerceIn(14f, 22f)) }
+
+    fun setNotifyDownloads(enabled: Boolean) = updateSettings { it.copy(notifyDownloads = enabled) }
+    fun setNotifyLiveTransactions(enabled: Boolean) = updateSettings { it.copy(notifyLiveTransactions = enabled) }
+    fun setNotifyBudgetAndSubs(enabled: Boolean) = updateSettings { it.copy(notifyBudgetAndSubs = enabled) }
+    fun setNotifyUpdates(enabled: Boolean) = updateSettings { it.copy(notifyUpdates = enabled) }
+    fun setNotifyReviewDigest(enabled: Boolean) = updateSettings { it.copy(notifyReviewDigest = enabled) }
 
     fun setMonthlyCap(capMajor: Double) {
         if (capMajor <= 0.0) return
@@ -1130,7 +1562,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             _syncState.value = SyncBannerState(isBusy = true, message = "Creating 16-digit account...")
             serverClient.createAccount(AppSettings.DEFAULT_SERVER_URL).onSuccess { account16 ->
-                settingsRepo.update { it.copy(accountNumber16 = account16) }
+                settingsRepo.update { it.copy(accountNumber16 = account16, lastBackupError = "") }
                 _syncState.value = SyncBannerState(message = "Account created — copy and save your 16-digit number.")
             }.onFailure { err ->
                 _syncState.value = SyncBannerState(message = err.localizedMessage ?: "Sign-up failed", isError = true)
@@ -1145,7 +1577,8 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                 settingsRepo.update {
                     it.copy(
                         accountNumber16 = info.accountNumber16,
-                        lastServerSyncMillis = info.lastBackupAt ?: it.lastServerSyncMillis
+                        lastServerSyncMillis = info.lastBackupAt ?: it.lastServerSyncMillis,
+                        lastBackupError = ""
                     )
                 }
                 _syncState.value = SyncBannerState(
@@ -1167,10 +1600,12 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
             _syncState.value = SyncBannerState(isBusy = true, message = "Backing up...")
             val json = repository.exportFullBackupJson()
             serverClient.pushBackup(AppSettings.DEFAULT_SERVER_URL, s.accountNumber16, json).onSuccess { updatedAt ->
-                settingsRepo.update { it.copy(lastServerSyncMillis = updatedAt) }
+                settingsRepo.update { it.copy(lastServerSyncMillis = updatedAt, lastBackupError = "") }
                 _syncState.value = SyncBannerState(message = "Backup complete.")
             }.onFailure { err ->
-                _syncState.value = SyncBannerState(message = err.localizedMessage ?: "Backup failed", isError = true)
+                val reason = err.localizedMessage ?: "Backup failed"
+                settingsRepo.update { it.copy(lastBackupError = reason) }
+                _syncState.value = SyncBannerState(message = reason, isError = true)
             }
         }
     }
@@ -1185,7 +1620,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
             _syncState.value = SyncBannerState(isBusy = true, message = "Restoring backup...")
             serverClient.pullBackup(AppSettings.DEFAULT_SERVER_URL, s.accountNumber16).onSuccess { json ->
                 val summary = repository.importFullBackupJson(json)
-                settingsRepo.update { it.copy(lastServerSyncMillis = System.currentTimeMillis()) }
+                settingsRepo.update { it.copy(lastServerSyncMillis = System.currentTimeMillis(), lastBackupError = "") }
                 _syncState.value = SyncBannerState(
                     message = "Restored ${summary.transactionsImported} transactions & ${summary.rulesRestored} rules."
                 )
@@ -1196,7 +1631,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun signOut16DigitAccount() {
-        updateSettings { it.copy(accountNumber16 = "", autoBackupEnabled = false) }
+        updateSettings { it.copy(accountNumber16 = "", autoBackupEnabled = false, lastBackupError = "") }
         _syncState.value = SyncBannerState(message = "Signed out.")
     }
 
@@ -1206,7 +1641,19 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
             runCatching {
                 val json = repository.exportFullBackupJson()
                 serverClient.pushBackup(AppSettings.DEFAULT_SERVER_URL, s.accountNumber16, json).onSuccess { ts ->
-                    settingsRepo.update { it.copy(lastServerSyncMillis = ts) }
+                    settingsRepo.update { it.copy(lastServerSyncMillis = ts, lastBackupError = "") }
+                }.onFailure { err ->
+                    val msg = err.localizedMessage ?: "Auto-backup could not reach server"
+                    settingsRepo.update { it.copy(lastBackupError = msg) }
+                    if (s.notifyReviewDigest) {
+                        notificationCenter.postBackupFailedAlert(msg)
+                    }
+                }
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Auto-backup error"
+                settingsRepo.update { it.copy(lastBackupError = msg) }
+                if (s.notifyReviewDigest) {
+                    notificationCenter.postBackupFailedAlert(msg)
                 }
             }
         }
@@ -1264,6 +1711,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
 
     override fun onCleared() {
         super.onCleared()
+        activeAgentJob?.cancel()
         chatGptOAuth.cancelPendingLogin()
         localModelManager.closeEngine()
     }

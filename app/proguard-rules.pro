@@ -20,6 +20,9 @@
 -keep class com.example.capture.BankNotificationListenerService { *; }
 -keep class com.example.capture.BankSmsReceiver { *; }
 -keep class com.example.updater.UpdateCheckWorker { *; }
+-keep class com.example.notifications.DownloadForegroundService { *; }
+-keep class com.example.notifications.NotificationActionReceiver { *; }
+-keep class com.example.notifications.SubscriptionReminderWorker { *; }
 
 # OkHttp
 -dontwarn okhttp3.**

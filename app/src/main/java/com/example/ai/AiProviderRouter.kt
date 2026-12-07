@@ -215,6 +215,15 @@ class AiProviderRouter(
             modelId = fetched.firstOrNull { it.isDefault }?.id ?: fetched.first().id
         }
 
+        if (chatGptOAuthManager.isAccessTokenExpiringSoon(token, bufferSeconds = 60L) &&
+            settings.chatGptRefreshToken.isNotBlank()
+        ) {
+            chatGptOAuthManager.refreshAccessToken().onSuccess { refreshed ->
+                token = refreshed.accessToken
+                accountId = refreshed.accountId
+            }
+        }
+
         return try {
             executeCodexResponsesStream(
                 accessToken = token,
@@ -227,7 +236,15 @@ class AiProviderRouter(
                 onToken = onToken
             )
         } catch (e: Exception) {
-            if (e.message?.contains("HTTP 401") == true && settings.chatGptRefreshToken.isNotBlank()) {
+            val msg = e.message.orEmpty()
+            val isAuthExpired = msg.contains("HTTP 401") ||
+                (msg.contains("HTTP 403") && (
+                    msg.contains("token", ignoreCase = true) ||
+                        msg.contains("expired", ignoreCase = true) ||
+                        msg.contains("unauthorized", ignoreCase = true) ||
+                        msg.contains("invalid_token", ignoreCase = true)
+                    ))
+            if (isAuthExpired && settings.chatGptRefreshToken.isNotBlank()) {
                 val refreshed = chatGptOAuthManager.refreshAccessToken().getOrThrow()
                 token = refreshed.accessToken
                 accountId = refreshed.accountId

@@ -4,8 +4,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.pdf.LoadParams
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import com.example.capture.BankAlertParser
 import com.example.data.model.TxSource
@@ -48,6 +50,15 @@ data class PdfExtractionResult(
     val renderedPageJpegs: List<ByteArray>,
     val heuristicRows: List<StagedTransaction>
 )
+
+sealed interface PdfExtractOutcome {
+    data class Success(val result: PdfExtractionResult) : PdfExtractOutcome
+    data class NeedsPassword(
+        val fileName: String,
+        val wrongPassword: Boolean = false,
+        val apiSupported: Boolean = Build.VERSION.SDK_INT >= 35
+    ) : PdfExtractOutcome
+}
 
 /**
  * Universal multi-dialect deterministic statement parser supporting Pakistani, Indian, MENA,
@@ -752,46 +763,95 @@ object StatementParser {
      *    for multimodal AI fallback on scanned PDFs.
      */
     suspend fun extractPdfUri(context: Context, uri: Uri): Result<PdfExtractionResult> =
+        extractPdfUriWithOutcome(context, uri, password = null).mapCatching { outcome ->
+            when (outcome) {
+                is PdfExtractOutcome.Success -> outcome.result
+                is PdfExtractOutcome.NeedsPassword ->
+                    error("${outcome.fileName} is password-protected.")
+            }
+        }
+
+    suspend fun extractPdfUriWithOutcome(
+        context: Context,
+        uri: Uri,
+        password: String? = null
+    ): Result<PdfExtractOutcome> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val fileName = queryDisplayName(context, uri) ?: "statement.pdf"
                 val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                     ?: error("Unable to open $fileName.")
-                val extractedText = extractTextFromPdfBytes(rawBytes)
-                val heuristicRows = parseStatementLinesFromText(extractedText)
+                val rawLatin = String(rawBytes, Charsets.ISO_8859_1)
+                val looksEncrypted = rawLatin.contains("/Encrypt")
+
+                val extractedText = if (looksEncrypted) "" else extractTextFromPdfBytes(rawBytes)
+                val heuristicRows = if (looksEncrypted) emptyList() else parseStatementLinesFromText(extractedText)
 
                 val pageImages = mutableListOf<ByteArray>()
-                if (heuristicRows.isEmpty() || extractedText.length < 80) {
-                    context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                        PdfRenderer(pfd).use { renderer ->
-                            val maxPages = renderer.pageCount.coerceAtMost(4)
-                            for (i in 0 until maxPages) {
-                                renderer.openPage(i).use { page ->
-                                    val targetW = 1024
-                                    val scale = targetW.toFloat() / page.width.coerceAtLeast(1)
-                                    val targetH = (page.height * scale).toInt().coerceIn(300, 1800)
-                                    val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                                    val canvas = Canvas(bmp)
-                                    canvas.drawColor(Color.WHITE)
-                                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                    val out = ByteArrayOutputStream()
-                                    bmp.compress(Bitmap.CompressFormat.JPEG, 78, out)
-                                    bmp.recycle()
-                                    pageImages.add(out.toByteArray())
-                                }
-                            }
+                if (looksEncrypted || heuristicRows.isEmpty() || extractedText.length < 80) {
+                    val renderOutcome = renderPdfPages(context, uri, password)
+                    when (renderOutcome) {
+                        is PdfRenderResult.Pages -> pageImages.addAll(renderOutcome.jpegs)
+                        is PdfRenderResult.PasswordRequired -> {
+                            return@runCatching PdfExtractOutcome.NeedsPassword(
+                                fileName = fileName,
+                                wrongPassword = !password.isNullOrEmpty(),
+                                apiSupported = Build.VERSION.SDK_INT >= 35
+                            )
                         }
                     }
                 }
 
-                PdfExtractionResult(
-                    fileName = fileName,
-                    extractedText = extractedText,
-                    renderedPageJpegs = pageImages,
-                    heuristicRows = heuristicRows
+                PdfExtractOutcome.Success(
+                    PdfExtractionResult(
+                        fileName = fileName,
+                        extractedText = extractedText,
+                        renderedPageJpegs = pageImages,
+                        heuristicRows = heuristicRows
+                    )
                 )
             }
         }
+
+    private sealed interface PdfRenderResult {
+        data class Pages(val jpegs: List<ByteArray>) : PdfRenderResult
+        data object PasswordRequired : PdfRenderResult
+    }
+
+    private fun renderPdfPages(context: Context, uri: Uri, password: String?): PdfRenderResult {
+        val pageImages = mutableListOf<ByteArray>()
+        try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                val renderer = if (Build.VERSION.SDK_INT >= 35 && !password.isNullOrEmpty()) {
+                    val params = LoadParams.Builder().setPassword(password).build()
+                    PdfRenderer(pfd, params)
+                } else {
+                    PdfRenderer(pfd)
+                }
+                renderer.use { r ->
+                    val maxPages = r.pageCount.coerceAtMost(4)
+                    for (i in 0 until maxPages) {
+                        r.openPage(i).use { page ->
+                            val targetW = 1024
+                            val scale = targetW.toFloat() / page.width.coerceAtLeast(1)
+                            val targetH = (page.height * scale).toInt().coerceIn(300, 1800)
+                            val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                            val canvas = Canvas(bmp)
+                            canvas.drawColor(Color.WHITE)
+                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            val out = ByteArrayOutputStream()
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 78, out)
+                            bmp.recycle()
+                            pageImages.add(out.toByteArray())
+                        }
+                    }
+                }
+            }
+        } catch (_: SecurityException) {
+            return PdfRenderResult.PasswordRequired
+        }
+        return PdfRenderResult.Pages(pageImages)
+    }
 
     fun parseStatementLinesFromText(text: String): List<StagedTransaction> {
         if (text.isBlank()) return emptyList()

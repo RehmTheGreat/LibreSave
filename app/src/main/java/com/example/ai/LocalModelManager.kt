@@ -1,7 +1,9 @@
 package com.example.ai
 
+import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.util.Log
@@ -10,6 +12,8 @@ import com.example.data.model.LocalModelEntity
 import com.example.data.model.LocalRuntimeType
 import com.example.data.model.ModelDownloadStatus
 import com.example.data.repository.LedgerRepository
+import com.example.notifications.DownloadForegroundService
+import com.example.notifications.LibreSaveNotificationCenter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,6 +57,7 @@ data class ModelDownloadLiveState(
     val progressPercent: Int = 0,
     val downloadedBytes: Long = 0L,
     val totalBytes: Long = 0L,
+    val bytesPerSec: Double = 0.0,
     val indeterminate: Boolean = true
 )
 
@@ -61,7 +66,8 @@ data class ModelDownloadLiveState(
  */
 class LocalModelManager(
     private val context: Context,
-    private val repository: LedgerRepository
+    private val repository: LedgerRepository,
+    private val notificationCenter: LibreSaveNotificationCenter? = null
 ) {
     private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val engineMutex = Mutex()
@@ -95,6 +101,20 @@ class LocalModelManager(
     private val _activeDownloads = MutableStateFlow<Map<String, ModelDownloadLiveState>>(emptyMap())
     val activeDownloads: StateFlow<Map<String, ModelDownloadLiveState>> = _activeDownloads.asStateFlow()
 
+    fun is64BitDevice(): Boolean = Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()
+
+    private fun primaryAbi(): String =
+        Build.SUPPORTED_ABIS.firstOrNull().orEmpty().ifBlank { "unknown" }
+
+    private fun availableRamMb(): Long {
+        return runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val mi = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(mi)
+            mi.availMem / (1024L * 1024L)
+        }.getOrDefault(2048L)
+    }
+
     private fun modelsDir(): File = File(context.filesDir, "gguf_models").apply { mkdirs() }
 
     private fun setLiveDownload(modelId: String, state: ModelDownloadLiveState) {
@@ -106,10 +126,17 @@ class LocalModelManager(
     }
 
     /**
-     * Resolves the best 4-bit Q4_K_M .gguf artifact from HuggingFace automatically and downloads it.
-     * Updates in-memory StateFlow immediately so UI never flickers or reverts buttons.
+     * Resolves the best 4-bit Q4_K_M .gguf artifact from HuggingFace automatically and downloads it
+     * via the persistent foreground download service.
      */
     suspend fun downloadPresetModel(model: LocalModelEntity): Result<File> {
+        if (!is64BitDevice()) {
+            return Result.failure(
+                IllegalStateException(
+                    "On-device GGUF inference requires a 64-bit Android device (arm64-v8a / x86_64). Detected ABI: ${primaryAbi()}. Use Cloud AI instead."
+                )
+            )
+        }
         if (_activeDownloads.value.containsKey(model.id)) {
             return Result.failure(IllegalStateException("${model.displayName} is already downloading."))
         }
@@ -122,6 +149,14 @@ class LocalModelManager(
                 progressPercent = 0,
                 indeterminate = true
             )
+        )
+        DownloadForegroundService.updateProgress(
+            context = context,
+            taskId = model.id,
+            title = "Downloading ${model.displayName}",
+            detail = "Resolving 4-bit GGUF on HuggingFace...",
+            progressPercent = 0,
+            indeterminate = true
         )
 
         return withContext(Dispatchers.IO) {
@@ -141,7 +176,6 @@ class LocalModelManager(
                 val targetFile = File(modelsDir(), safeFileName)
                 val tmpFile = File(modelsDir(), "$safeFileName.part")
 
-                // Scoped URL-only update (never overwrite status with stale LocalModelEntity copy!)
                 repository.updateLocalModelDownloadUrl(model.id, resolved.downloadUrl)
 
                 setLiveDownload(
@@ -159,7 +193,7 @@ class LocalModelManager(
                 try {
                     val req = Request.Builder()
                         .url(resolved.downloadUrl)
-                        .header("User-Agent", "LibreSave-Android/0.2")
+                        .header("User-Agent", "LibreSave-Android/1.0")
                         .get()
                         .build()
                     val call = httpClient.newCall(req)
@@ -171,6 +205,10 @@ class LocalModelManager(
                         val totalBytes = body.contentLength().takeIf { it > 0L } ?: resolved.expectedBytes
                         var downloaded = 0L
                         var lastUiUpdateMs = 0L
+                        var lastNotifUpdateMs = 0L
+                        var lastSpeedBytes = 0L
+                        var lastSpeedMs = System.currentTimeMillis()
+                        var currentSpeedBps = 0.0
                         var lastDbPct = 0
 
                         setLiveDownload(
@@ -201,6 +239,13 @@ class LocalModelManager(
                                     } else {
                                         0
                                     }
+                                    val speedElapsed = nowMs - lastSpeedMs
+                                    if (speedElapsed >= 600L) {
+                                        currentSpeedBps = ((downloaded - lastSpeedBytes) * 1000.0) / speedElapsed.coerceAtLeast(1L)
+                                        lastSpeedBytes = downloaded
+                                        lastSpeedMs = nowMs
+                                    }
+
                                     if (nowMs - lastUiUpdateMs >= 200L) {
                                         lastUiUpdateMs = nowMs
                                         setLiveDownload(
@@ -211,8 +256,25 @@ class LocalModelManager(
                                                 progressPercent = pct,
                                                 downloadedBytes = downloaded,
                                                 totalBytes = totalBytes,
+                                                bytesPerSec = currentSpeedBps,
                                                 indeterminate = totalBytes <= 0L
                                             )
+                                        )
+                                    }
+                                    if (nowMs - lastNotifUpdateMs >= 500L) {
+                                        lastNotifUpdateMs = nowMs
+                                        DownloadForegroundService.updateProgress(
+                                            context = context,
+                                            taskId = model.id,
+                                            title = "Downloading ${model.displayName}",
+                                            detail = DownloadForegroundService.formatProgressDetail(
+                                                downloadedBytes = downloaded,
+                                                totalBytes = totalBytes,
+                                                bytesPerSec = currentSpeedBps,
+                                                fallbackStage = "Downloading..."
+                                            ),
+                                            progressPercent = pct,
+                                            indeterminate = totalBytes <= 0L
                                         )
                                     }
                                     if (totalBytes > 0L && pct - lastDbPct >= 5) {
@@ -233,16 +295,27 @@ class LocalModelManager(
                             model.id,
                             ModelDownloadLiveState(
                                 modelId = model.id,
-                                stage = "Verifying GGUF...",
+                                stage = "Verifying GGUF architecture...",
                                 progressPercent = 99,
                                 downloadedBytes = downloaded,
                                 totalBytes = totalBytes.coerceAtLeast(downloaded),
                                 indeterminate = true
                             )
                         )
+                        DownloadForegroundService.updateProgress(
+                            context = context,
+                            taskId = model.id,
+                            title = "Verifying ${model.displayName}",
+                            detail = "Checking GGUF header & architecture...",
+                            progressPercent = 99,
+                            indeterminate = true
+                        )
 
-                        require(isValidGgufHeader(tmpFile)) {
-                            "Downloaded file is not a valid GGUF model."
+                        val meta = GgufHeaderInspector.inspectFile(tmpFile).getOrElse { err ->
+                            error("Downloaded file is not a valid GGUF model: ${err.localizedMessage}")
+                        }
+                        require(meta.isSupportedByEmbeddedRuntime) {
+                            "Downloaded model uses unsupported GGUF architecture '${meta.architecture ?: "unknown"}' for this embedded runtime."
                         }
 
                         if (targetFile.exists()) targetFile.delete()
@@ -258,6 +331,10 @@ class LocalModelManager(
                             filePath = targetFile.absolutePath,
                             sizeBytes = targetFile.length()
                         )
+                        notificationCenter?.postDownloadResult(
+                            title = "${model.displayName} ready",
+                            message = "Verified ${meta.architecture ?: "GGUF"} on-device model ready for offline chat."
+                        )
                         targetFile
                     }
                 } catch (e: Exception) {
@@ -271,12 +348,18 @@ class LocalModelManager(
                         sizeBytes = 0L
                     )
                     if (cancelled) throw CancellationException("Download cancelled")
+                    notificationCenter?.postDownloadResult(
+                        title = "${model.displayName} download failed",
+                        message = e.localizedMessage ?: "Check your connection and retry.",
+                        isError = true
+                    )
                     throw e
                 }
             }.also {
                 activeCalls.remove(model.id)
                 cancelledIds.remove(model.id)
                 clearLiveDownload(model.id)
+                DownloadForegroundService.finishTask(context, model.id)
             }
         }
     }
@@ -287,6 +370,7 @@ class LocalModelManager(
         cancelledIds.add(modelId)
         activeCalls.remove(modelId)?.cancel()
         clearLiveDownload(modelId)
+        DownloadForegroundService.finishTask(context, modelId)
         lifecycleScope.launch {
             repository.updateLocalModelDownload(
                 id = modelId,
@@ -299,7 +383,8 @@ class LocalModelManager(
     }
 
     /**
-     * Imports any user-supplied .gguf file from phone storage via SAF.
+     * Imports any user-supplied .gguf file from phone storage via SAF, validating its GGUF header
+     * and checking architecture compatibility against the embedded llama.cpp runtime.
      */
     suspend fun importGgufFile(uri: Uri): Result<LocalModelEntity> = withContext(Dispatchers.IO) {
         runCatching {
@@ -321,9 +406,15 @@ class LocalModelManager(
                 }
             } ?: error("Cannot read selected file.")
 
-            if (!isValidGgufHeader(tmpFile)) {
+            val meta = GgufHeaderInspector.inspectFile(tmpFile).getOrElse { err ->
                 tmpFile.delete()
-                error("Selected file is not a valid GGUF model (.gguf).")
+                error("Selected file is not a valid GGUF model: ${err.localizedMessage}")
+            }
+            if (!meta.isSupportedByEmbeddedRuntime) {
+                tmpFile.delete()
+                error(
+                    "Model architecture '${meta.architecture ?: "unknown"}' is not supported by the embedded llama.cpp engine. Supported families include qwen3, qwen2, lfm2, llama, gemma3, phi3, mistral, smollm3."
+                )
             }
 
             if (targetFile.exists()) targetFile.delete()
@@ -333,10 +424,11 @@ class LocalModelManager(
             }
 
             val sizeMb = (targetFile.length() / (1024L * 1024L)).coerceAtLeast(1L)
+            val archLabel = meta.architecture ?: "gguf"
             val entity = LocalModelEntity(
                 id = modelId,
                 displayName = cleanBase.take(36),
-                variantTag = "Imported GGUF",
+                variantTag = "Imported ($archLabel)",
                 quantization = "$sizeMb MB",
                 runtimeType = LocalRuntimeType.NATIVE_GGUF,
                 modelIdentifier = safeFileName,
@@ -344,7 +436,7 @@ class LocalModelManager(
                 status = ModelDownloadStatus.READY,
                 progressPercent = 100,
                 fileSizeBytes = targetFile.length(),
-                notes = "Imported from device storage"
+                notes = "Imported GGUF · arch=$archLabel"
             )
             repository.upsertLocalModel(entity)
             entity
@@ -358,7 +450,8 @@ class LocalModelManager(
         if (model.localFilePath.isNotBlank()) {
             runCatching { File(model.localFilePath).delete() }
         }
-        val isBuiltInPreset = model.id == LibreSaveDatabase.MODEL_LFM3_ID || model.id == LibreSaveDatabase.MODEL_K2_ID
+        val isBuiltInPreset =
+            model.id == LibreSaveDatabase.MODEL_QWEN3_ID || model.id == LibreSaveDatabase.MODEL_LFM25_ID
         if (isBuiltInPreset) {
             repository.updateLocalModelDownload(
                 id = model.id,
@@ -383,6 +476,9 @@ class LocalModelManager(
         temperature: Float,
         onToken: (String) -> Unit
     ): Pair<String, Double> = withContext(Dispatchers.IO) {
+        if (!is64BitDevice()) {
+            error("On-device GGUF models require a 64-bit Android device (detected ${primaryAbi()}). Switch to a Cloud AI provider.")
+        }
         val file = File(model.localFilePath)
         require(model.localFilePath.isNotBlank() && file.exists() && file.length() > 0L) {
             "${model.displayName} is not downloaded yet. Download it in Settings -> On-Device Models."
@@ -462,6 +558,14 @@ class LocalModelManager(
         }
     }
 
+    private data class InitAttemptConfig(
+        val label: String,
+        val useMmap: Boolean,
+        val nCtx: Int,
+        val nBatch: Int,
+        val nThreads: Int
+    )
+
     private fun ensureModelLoadedLocked(model: LocalModelEntity, file: File, threads: Int): Int {
         val currentCtx = activeContextId
         if (currentCtx != null && loadedModelPath == file.absolutePath && loadedThreads == threads) {
@@ -469,37 +573,93 @@ class LocalModelManager(
         }
         releaseLocked()
 
-        _engineState.value = LocalEngineState.Loading(model.displayName)
-        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-        val fd = pfd.detachFd()
-        val uriString = Uri.fromFile(file).toString()
+        // 1. Validate GGUF header & architecture BEFORE touching native code
+        val meta = GgufHeaderInspector.inspectFile(file).getOrElse { err ->
+            error("${model.displayName} file is corrupted or not a valid GGUF (${err.localizedMessage}). Delete and re-download it.")
+        }
+        val arch = meta.architecture ?: "unknown"
+        if (!meta.isSupportedByEmbeddedRuntime) {
+            error(
+                "${model.displayName} uses architecture '$arch', which is not supported by the embedded llama.cpp engine. Download Qwen3-1.7B or LFM2.5-1.2B in Settings -> On-Device Models."
+            )
+        }
 
-        val initParams = mapOf<String, Any>(
-            "model" to uriString,
-            "model_fd" to fd,
-            "use_mmap" to true,
-            "use_mlock" to false,
-            "n_ctx" to 4096,
-            "n_batch" to 512,
-            "n_threads" to threads,
-            "n_gpu_layers" to 0,
-            "embedding" to false,
-            "vocab_only" to false
+        _engineState.value = LocalEngineState.Loading(model.displayName)
+
+        // 2. Compute safe RAM-aware context & batch sizes
+        val availMb = availableRamMb()
+        val (safeCtx, safeBatch) = when {
+            availMb < 1536L -> 1024 to 128
+            availMb < 3072L -> 2048 to 256
+            else -> 4096 to 512
+        }
+        val modelCtxCap = meta.contextLength?.coerceAtLeast(512) ?: 4096
+        val targetCtx = safeCtx.coerceAtMost(modelCtxCap)
+
+        // 3. Progressive 3-attempt fallback ladder for OEM mmap / low-RAM quirks
+        val attempts = listOf(
+            InitAttemptConfig("mmap+adaptive", useMmap = true, nCtx = targetCtx, nBatch = safeBatch, nThreads = threads),
+            InitAttemptConfig("nommap+2k", useMmap = false, nCtx = targetCtx.coerceAtMost(2048), nBatch = 128, nThreads = threads),
+            InitAttemptConfig("safe-1k", useMmap = false, nCtx = targetCtx.coerceAtMost(1024), nBatch = 64, nThreads = 2)
         )
 
-        val res = llama.startEngine(initParams) { token ->
-            activeTokenSink?.invoke(token)
-        }
-        val ctxId = (res?.get("contextId") as? Number)?.toInt()
-            ?: error("Could not initialize native GGUF engine for ${model.displayName}.")
+        val uriString = Uri.fromFile(file).toString()
+        var lastError: String? = null
 
-        activeContextId = ctxId
-        loadedModelId = model.id
-        loadedModelPath = file.absolutePath
-        loadedThreads = threads
-        _engineState.value = LocalEngineState.Loaded(model.id, model.displayName)
-        Log.i("LocalModelManager", "Loaded native GGUF ${model.displayName} (ctx=$ctxId, threads=$threads)")
-        return ctxId
+        for (attempt in attempts) {
+            var pfd: ParcelFileDescriptor? = null
+            var detached = false
+            try {
+                pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                val fd = pfd.detachFd()
+                detached = true
+                pfd = null
+
+                val initParams = mapOf<String, Any>(
+                    "model" to uriString,
+                    "model_fd" to fd,
+                    "use_mmap" to attempt.useMmap,
+                    "use_mlock" to false,
+                    "n_ctx" to attempt.nCtx,
+                    "n_batch" to attempt.nBatch,
+                    "n_threads" to attempt.nThreads,
+                    "n_gpu_layers" to 0,
+                    "embedding" to false,
+                    "vocab_only" to false
+                )
+
+                val res = llama.startEngine(initParams) { token ->
+                    activeTokenSink?.invoke(token)
+                }
+                val ctxId = (res?.get("contextId") as? Number)?.toInt()
+                if (ctxId != null && ctxId >= 0) {
+                    activeContextId = ctxId
+                    loadedModelId = model.id
+                    loadedModelPath = file.absolutePath
+                    loadedThreads = threads
+                    _engineState.value = LocalEngineState.Loaded(model.id, model.displayName)
+                    Log.i(
+                        "LocalModelManager",
+                        "Loaded native GGUF ${model.displayName} (arch=$arch, attempt=${attempt.label}, ctx=$ctxId, n_ctx=${attempt.nCtx}, availRam=${availMb}MB)"
+                    )
+                    return ctxId
+                }
+                lastError = "${attempt.label}: engine returned null context"
+            } catch (e: Throwable) {
+                lastError = "${attempt.label}: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                Log.w("LocalModelManager", "GGUF init attempt '${attempt.label}' failed for ${model.displayName}", e)
+            } finally {
+                if (!detached) {
+                    runCatching { pfd?.close() }
+                }
+            }
+        }
+
+        _engineState.value = LocalEngineState.Standby
+        error(
+            "Could not initialize ${model.displayName} (arch=$arch, ABI=${primaryAbi()}, free RAM=${availMb}MB). " +
+                "Last error: ${lastError ?: "native init returned null"}. Try closing background apps or using the smaller LFM2.5-1.2B preset."
+        )
     }
 
     private fun scheduleIdleUnload(seconds: Int) {
@@ -547,15 +707,16 @@ class LocalModelManager(
 
     private fun resolveHuggingFaceGguf(model: LocalModelEntity): ResolvedGguf {
         val candidateRepos = when (model.id) {
-            LibreSaveDatabase.MODEL_LFM3_ID -> listOf(
-                "AtomicChat/LFM3-1.7B-Uncensored-GGUF",
-                "mradermacher/LFM3-1.7B-Uncensored-i1-GGUF",
-                "mradermacher/LFM3-1.7B-Uncensored-GGUF"
+            LibreSaveDatabase.MODEL_QWEN3_ID -> listOf(
+                "mradermacher/Huihui-Qwen3-1.7B-abliterated-v2-GGUF",
+                "mradermacher/Qwen3-1.7B-uncensored-GGUF",
+                "ElementMerc/qwen3-1.7b-uncensored-GGUF",
+                "swittk/Qwen3-1.7B-abliterated-Q4_K_M-GGUF"
             )
-            LibreSaveDatabase.MODEL_K2_ID -> listOf(
-                "mradermacher/K2-Horizon-0.9B-heretic-i1-GGUF",
-                "mradermacher/K2-Horizon-0.9B-heretic-GGUF",
-                "mradermacher/K2-Horizon-0.9B-abliterated-i1-GGUF"
+            LibreSaveDatabase.MODEL_LFM25_ID -> listOf(
+                "zaakirio/LFM2.5-1.2B-Instruct-Uncensored-GGUF",
+                "mradermacher/Huihui-LFM2.5-1.2B-Instruct-abliterated-GGUF",
+                "mlabonne/Qwen3-0.6B-abliterated-GGUF"
             )
             else -> listOf(model.modelIdentifier)
         }.filter { it.contains("/") }
@@ -575,7 +736,7 @@ class LocalModelManager(
                 val treeUrl = "https://huggingface.co/api/models/$repo/tree/main"
                 val req = Request.Builder()
                     .url(treeUrl)
-                    .header("User-Agent", "LibreSave-Android/0.2")
+                    .header("User-Agent", "LibreSave-Android/1.0")
                     .get()
                     .build()
                 val call = httpClient.newCall(req)
@@ -621,20 +782,6 @@ class LocalModelManager(
         error("Could not find a 4-bit GGUF file automatically (${lastError ?: "network error"}). You can also tap Import .gguf File.")
     }
 
-    private fun isValidGgufHeader(file: File): Boolean {
-        if (!file.exists() || file.length() < 4L) return false
-        return runCatching {
-            file.inputStream().use { input ->
-                val magic = ByteArray(4)
-                input.read(magic) == 4 &&
-                    magic[0] == 'G'.code.toByte() &&
-                    magic[1] == 'G'.code.toByte() &&
-                    magic[2] == 'U'.code.toByte() &&
-                    magic[3] == 'F'.code.toByte()
-            }
-        }.getOrDefault(false)
-    }
-
     private fun queryDisplayName(uri: Uri): String? {
         return runCatching {
             context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -661,3 +808,4 @@ class LocalModelManager(
         return sb.toString()
     }
 }
+

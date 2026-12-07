@@ -84,6 +84,8 @@ data class MerchantRuleEntity(
     val displayMerchant: String,
     val categoryId: String,
     val targetTxType: String? = null,
+    val directionFilter: String? = null, // "DEBIT", "CREDIT", or null (any)
+    val alwaysAsk: Boolean = false,
     val explanation: String = "",
     val createdFrom: String = "MANUAL",
     val matchCount: Int = 1,
@@ -145,6 +147,7 @@ data class ChatMessageEntity(
     val proposedActionJson: String? = null,
     val actionApplied: Boolean = false,
     val actionDismissed: Boolean = false,
+    val undoSnapshotJson: String? = null,
     val timestampMillis: Long = System.currentTimeMillis()
 )
 
@@ -155,7 +158,7 @@ data class LocalModelEntity(
     val variantTag: String,
     val quantization: String,
     val runtimeType: String = LocalRuntimeType.NATIVE_GGUF,
-    val modelIdentifier: String, // HuggingFace repo id (e.g. AtomicChat/LFM3-1.7B-Uncensored-GGUF) or filename
+    val modelIdentifier: String, // HuggingFace repo id or filename
     val downloadUrl: String = "",
     val localFilePath: String = "",
     val status: String = ModelDownloadStatus.NOT_DOWNLOADED,
@@ -164,3 +167,118 @@ data class LocalModelEntity(
     val recommendedFlags: String = "",
     val notes: String = ""
 )
+
+object SubscriptionCycle {
+    const val WEEKLY = "WEEKLY"
+    const val MONTHLY = "MONTHLY"
+    const val QUARTERLY = "QUARTERLY"
+    const val YEARLY = "YEARLY"
+    const val CUSTOM_DAYS = "CUSTOM_DAYS"
+
+    fun label(cycle: String, customDays: Int = 30): String = when (cycle) {
+        WEEKLY -> "Weekly"
+        MONTHLY -> "Monthly"
+        QUARTERLY -> "Quarterly"
+        YEARLY -> "Yearly"
+        CUSTOM_DAYS -> "Every ${customDays.coerceAtLeast(1)}d"
+        else -> "Monthly"
+    }
+}
+
+object SubscriptionStatus {
+    const val ACTIVE = "ACTIVE"
+    const val PAUSED = "PAUSED"
+    const val CANCELLED = "CANCELLED"
+}
+
+@Entity(
+    tableName = "subscriptions",
+    indices = [
+        Index(value = ["status"]),
+        Index(value = ["nextBillingMillis"])
+    ]
+)
+data class SubscriptionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    val amountMinor: Long,
+    val billingCycle: String = SubscriptionCycle.MONTHLY,
+    val customCycleDays: Int = 30,
+    val isFreeTrial: Boolean = false,
+    val trialEndMillis: Long? = null,
+    val nextBillingMillis: Long,
+    val remindDaysBefore: Int = 2,
+    val status: String = SubscriptionStatus.ACTIVE,
+    val categoryId: String = "subscriptions",
+    val cancelUrl: String = "",
+    val notes: String = "",
+    val autoDetected: Boolean = false,
+    val lastNotifiedCycleMillis: Long = 0L,
+    val createdAt: Long = System.currentTimeMillis()
+) {
+    /** Normalized monthly spend in minor units (cents/paisa). Active free trials count as 0 until paid. */
+    fun normalizedMonthlyMinor(): Long {
+        if (status != SubscriptionStatus.ACTIVE) return 0L
+        if (isFreeTrial) return 0L
+        return when (billingCycle) {
+            SubscriptionCycle.WEEKLY -> (amountMinor * 52L) / 12L
+            SubscriptionCycle.MONTHLY -> amountMinor
+            SubscriptionCycle.QUARTERLY -> amountMinor / 3L
+            SubscriptionCycle.YEARLY -> amountMinor / 12L
+            SubscriptionCycle.CUSTOM_DAYS -> {
+                val days = customCycleDays.coerceAtLeast(1)
+                (amountMinor * 30L) / days
+            }
+            else -> amountMinor
+        }
+    }
+
+    /** The upcoming deadline timestamp to alert on (trial end for free trials, otherwise next billing). */
+    fun effectiveTargetMillis(): Long = if (isFreeTrial && trialEndMillis != null) trialEndMillis else nextBillingMillis
+
+    /** Returns true if active, within reminder window, not already past by >24h, and not yet notified for this cycle. */
+    fun shouldFireReminder(nowMillis: Long): Boolean {
+        if (status != SubscriptionStatus.ACTIVE) return false
+        val target = effectiveTargetMillis()
+        if (lastNotifiedCycleMillis == target) return false
+        val windowMs = remindDaysBefore.coerceAtLeast(0).toLong() * DAY_MS
+        val diff = target - nowMillis
+        return diff <= windowMs && diff >= -DAY_MS
+    }
+
+    /** Days remaining until target date (0 = today, negative = overdue). */
+    fun daysUntilTarget(nowMillis: Long): Int {
+        val diff = effectiveTargetMillis() - nowMillis
+        return if (diff >= 0) ((diff + DAY_MS - 1) / DAY_MS).toInt() else (diff / DAY_MS).toInt()
+    }
+
+    /** Advances [nextBillingMillis] forward by cycle increments until it is strictly after [nowMillis]. */
+    fun advanceBillingPast(nowMillis: Long): Long {
+        var next = nextBillingMillis
+        if (next > nowMillis) return next
+        var guard = 0
+        while (next <= nowMillis && guard < 120) {
+            next = addOneCycle(next, billingCycle, customCycleDays)
+            guard++
+        }
+        return next
+    }
+
+    companion object {
+        const val DAY_MS = 86_400_000L
+
+        fun addOneCycle(baseMillis: Long, billingCycle: String, customCycleDays: Int = 30): Long {
+            val cal = java.util.Calendar.getInstance().apply { timeInMillis = baseMillis }
+            when (billingCycle) {
+                SubscriptionCycle.WEEKLY -> cal.add(java.util.Calendar.DAY_OF_YEAR, 7)
+                SubscriptionCycle.MONTHLY -> cal.add(java.util.Calendar.MONTH, 1)
+                SubscriptionCycle.QUARTERLY -> cal.add(java.util.Calendar.MONTH, 3)
+                SubscriptionCycle.YEARLY -> cal.add(java.util.Calendar.YEAR, 1)
+                SubscriptionCycle.CUSTOM_DAYS -> cal.add(java.util.Calendar.DAY_OF_YEAR, customCycleDays.coerceAtLeast(1))
+                else -> cal.add(java.util.Calendar.MONTH, 1)
+            }
+            return cal.timeInMillis
+        }
+    }
+}
+

@@ -11,6 +11,8 @@ import com.example.data.local.LibreSaveDatabase
 import com.example.data.prefs.AppSettingsRepository
 import com.example.data.repository.LedgerRepository
 import com.example.data.sync.ServerBackupClient
+import com.example.notifications.LibreSaveNotificationCenter
+import com.example.notifications.SubscriptionReminderWorker
 import com.example.updater.AppUpdateManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,6 +28,8 @@ class LibreSaveApplication : Application() {
     lateinit var settingsRepository: AppSettingsRepository
         private set
     lateinit var ledgerRepository: LedgerRepository
+        private set
+    lateinit var notificationCenter: LibreSaveNotificationCenter
         private set
     lateinit var serverBackupClient: ServerBackupClient
         private set
@@ -49,9 +53,16 @@ class LibreSaveApplication : Application() {
         database = LibreSaveDatabase.getInstance(this)
         settingsRepository = AppSettingsRepository(this)
         ledgerRepository = LedgerRepository(database, settingsRepository)
+        notificationCenter = LibreSaveNotificationCenter(this, settingsRepository).apply {
+            ensureAllChannels()
+        }
         serverBackupClient = ServerBackupClient()
-        alertIngestionManager = AlertIngestionManager(ledgerRepository)
-        localModelManager = LocalModelManager(this, ledgerRepository)
+        alertIngestionManager = AlertIngestionManager(
+            repository = ledgerRepository,
+            settingsRepository = settingsRepository,
+            notificationCenter = notificationCenter
+        )
+        localModelManager = LocalModelManager(this, ledgerRepository, notificationCenter)
         chatGptOAuthManager = ChatGptOAuthManager(settingsRepository)
         modelCatalogFetcher = ModelCatalogFetcher(settingsRepository, chatGptOAuthManager)
         aiProviderRouter = AiProviderRouter(
@@ -61,12 +72,15 @@ class LibreSaveApplication : Application() {
             modelCatalogFetcher = modelCatalogFetcher
         )
         financialAgentEngine = FinancialAgentEngine(ledgerRepository, settingsRepository, aiProviderRouter)
-        appUpdateManager = AppUpdateManager(this, settingsRepository)
+        appUpdateManager = AppUpdateManager(this, settingsRepository, notificationCenter)
 
         appScope.launch {
             ledgerRepository.ensureSeeded()
             val settings = settingsRepository.getSettingsOnce()
             appUpdateManager.schedulePeriodicChecks(settings.autoCheckUpdates)
+            SubscriptionReminderWorker.scheduleDaily(this@LibreSaveApplication)
+            SubscriptionReminderWorker.runImmediateCheck(this@LibreSaveApplication)
         }
     }
 }
+
