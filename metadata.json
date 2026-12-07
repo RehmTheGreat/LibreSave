@@ -1,0 +1,6 @@
+{
+  "name": "LibreSave",
+  "description": "Free, privacy-first Android expense & income ledger with monthly spending cap, automatic bank notification & SMS capture, AI CSV/PDF statement classifier, BYOK & on-device uncensored LLM agent, and 16-digit self-hosted backup.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,236 @@
+package com.example
+
+import android.content.Intent
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SyncAlt
+import androidx.compose.material.icons.outlined.AccountBalanceWallet
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.SyncAlt
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.screens.AgentScreen
+import com.example.ui.screens.ImportSyncScreen
+import com.example.ui.screens.LedgerScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.theme.LibreSaveTheme
+import com.example.ui.viewmodel.LibreSaveViewModel
+
+private data class NavTab(
+    val label: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+    val testTag: String
+)
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: LibreSaveViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        handleOAuthIntent(intent)
+
+        setContent {
+            val settings by viewModel.settings.collectAsStateWithLifecycle()
+            LibreSaveTheme(
+                themeMode = settings.themeMode,
+                useDynamicColor = settings.useDynamicColor,
+                amoledBlack = settings.amoledBlack,
+                accentPalette = settings.accentPalette
+            ) {
+                LibreSaveRoot(viewModel = viewModel)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOAuthIntent(intent)
+    }
+
+    private fun handleOAuthIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme == "libresave" && data.host == "auth") {
+            viewModel.handleChatGptCallback(data)
+        }
+    }
+}
+
+@Composable
+private fun LibreSaveRoot(viewModel: LibreSaveViewModel) {
+    val tabs = remember {
+        listOf(
+            NavTab("Ledger", Icons.Filled.AccountBalanceWallet, Icons.Outlined.AccountBalanceWallet, "nav_ledger"),
+            NavTab("Import", Icons.Filled.SyncAlt, Icons.Outlined.SyncAlt, "nav_import"),
+            NavTab("Agent", Icons.Filled.AutoAwesome, Icons.Outlined.AutoAwesome, "nav_agent"),
+            NavTab("Settings", Icons.Filled.Settings, Icons.Outlined.Settings, "nav_settings")
+        )
+    }
+
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    val syncState by viewModel.syncState.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    // Support back button returning to Home Ledger tab from secondary tabs
+    BackHandler(enabled = selectedTab != 0) {
+        selectedTab = 0
+    }
+
+    LaunchedEffect(syncState.message) {
+        val msg = syncState.message
+        if (!msg.isNullOrBlank() && !syncState.isBusy) {
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearSyncBanner()
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useRail = maxWidth >= 600.dp
+
+        if (useRail) {
+            Scaffold(
+                contentWindowInsets = WindowInsets.safeDrawing,
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                containerColor = MaterialTheme.colorScheme.background
+            ) { innerPadding ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                ) {
+                    NavigationRail(modifier = Modifier.fillMaxHeight()) {
+                        tabs.forEachIndexed { index, tab ->
+                            NavigationRailItem(
+                                selected = selectedTab == index,
+                                onClick = { selectedTab = index },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selectedTab == index) tab.selectedIcon else tab.unselectedIcon,
+                                        contentDescription = tab.label
+                                    )
+                                },
+                                label = { Text(tab.label) },
+                                modifier = Modifier.testTag(tab.testTag)
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                        contentAlignment = Alignment.TopCenter
+                    ) {
+                        TabContent(
+                            selectedTab = selectedTab,
+                            viewModel = viewModel,
+                            onSwitchTab = { selectedTab = it },
+                            modifier = Modifier.widthIn(max = 760.dp)
+                        )
+                    }
+                }
+            }
+        } else {
+            Scaffold(
+                contentWindowInsets = WindowInsets.safeDrawing,
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                containerColor = MaterialTheme.colorScheme.background,
+                bottomBar = {
+                    NavigationBar {
+                        tabs.forEachIndexed { index, tab ->
+                            NavigationBarItem(
+                                selected = selectedTab == index,
+                                onClick = { selectedTab = index },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selectedTab == index) tab.selectedIcon else tab.unselectedIcon,
+                                        contentDescription = tab.label
+                                    )
+                                },
+                                label = { Text(tab.label) },
+                                modifier = Modifier.testTag(tab.testTag)
+                            )
+                        }
+                    }
+                }
+            ) { innerPadding ->
+                TabContent(
+                    selectedTab = selectedTab,
+                    viewModel = viewModel,
+                    onSwitchTab = { selectedTab = it },
+                    modifier = Modifier.padding(innerPadding)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TabContent(
+    selectedTab: Int,
+    viewModel: LibreSaveViewModel,
+    onSwitchTab: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    when (selectedTab) {
+        0 -> LedgerScreen(
+            viewModel = viewModel,
+            onNavigateToImport = { onSwitchTab(1) },
+            modifier = modifier
+        )
+        1 -> ImportSyncScreen(
+            viewModel = viewModel,
+            modifier = modifier
+        )
+        2 -> AgentScreen(
+            viewModel = viewModel,
+            onNavigateToSettings = { onSwitchTab(3) },
+            modifier = modifier
+        )
+        else -> SettingsScreen(
+            viewModel = viewModel,
+            modifier = modifier
+        )
+    }
+}

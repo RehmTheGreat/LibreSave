@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">LibreSave</string>
+    <string name="nav_ledger">Ledger</string>
+    <string name="nav_import">Import</string>
+    <string name="nav_agent">Agent</string>
+    <string name="nav_settings">Settings</string>
+    <string name="notification_listener_label">LibreSave Bank Alert Sync</string>
+    <string name="action_add_transaction">Add transaction</string>
+    <string name="action_send_message">Send message</string>
+</resources>
