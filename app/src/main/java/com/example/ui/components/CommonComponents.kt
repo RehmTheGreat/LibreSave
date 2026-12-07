@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -20,30 +21,42 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CreditCard
 import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.Handshake
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Label
+import androidx.compose.material.icons.filled.LocalAtm
 import androidx.compose.material.icons.filled.MedicalServices
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.ReceiptLong
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Restaurant
+import androidx.compose.material.icons.filled.Savings
+import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.ShoppingBag
 import androidx.compose.material.icons.filled.ShoppingCart
+import androidx.compose.material.icons.filled.Spa
 import androidx.compose.material.icons.filled.Subscriptions
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.SyncAlt
+import androidx.compose.material.icons.filled.VolunteerActivism
 import androidx.compose.material.icons.filled.Work
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
@@ -82,7 +95,16 @@ fun categoryIcon(iconKey: String): ImageVector = when (iconKey) {
     "medical_services" -> Icons.Filled.MedicalServices
     "subscriptions" -> Icons.Filled.Subscriptions
     "movie" -> Icons.Filled.Movie
+    "school" -> Icons.Filled.School
+    "spa" -> Icons.Filled.Spa
+    "volunteer_activism" -> Icons.Filled.VolunteerActivism
     "swap_horiz" -> Icons.Filled.SwapHoriz
+    "sync_alt" -> Icons.Filled.SyncAlt
+    "account_balance_wallet" -> Icons.Filled.AccountBalanceWallet
+    "credit_card" -> Icons.Filled.CreditCard
+    "savings" -> Icons.Filled.Savings
+    "handshake" -> Icons.Filled.Handshake
+    "local_atm" -> Icons.Filled.LocalAtm
     "payments" -> Icons.Filled.Payments
     "work" -> Icons.Filled.Work
     "replay" -> Icons.Filled.Replay
@@ -170,6 +192,8 @@ fun ModelPickerBottomSheet(
     settings: AppSettings,
     localModels: List<LocalModelEntity>,
     engineState: LocalEngineState,
+    fetchingModelsFor: AiProviderType? = null,
+    onRefreshChatGptModels: () -> Unit = {},
     onSelectModel: (AiProviderType, String?, String?) -> Unit,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit
@@ -180,8 +204,10 @@ fun ModelPickerBottomSheet(
     val hasChatGpt = settings.chatGptAccessToken.isNotBlank()
     val hasGemini = settings.geminiApiKey.isNotBlank()
     val hasGroq = settings.groqApiKey.isNotBlank()
-    val hasCustom = settings.customBaseUrl.isNotBlank() && settings.customModelId.isNotBlank() && settings.customApiKey.isNotBlank()
+    val hasCustom = settings.customBaseUrl.isNotBlank() && settings.customModelId.isNotBlank()
     val hasAnyReady = downloadedLocal.isNotEmpty() || hasChatGpt || hasGemini || hasGroq || hasCustom
+
+    val liveChatGptModels = settings.cachedChatGptModels
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -190,6 +216,7 @@ fun ModelPickerBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 8.dp)
         ) {
             Text(
@@ -249,31 +276,80 @@ fun ModelPickerBottomSheet(
                     }
                 }
 
-                // ChatGPT Codex Models (when signed in)
+                // Live-Fetched ChatGPT Models (zero hardcoded IDs)
                 if (hasChatGpt) {
                     item {
-                        Text(
-                            text = "CHATGPT (${settings.chatGptAccountLabel.ifBlank { "CONNECTED" }})",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
-                        )
-                    }
-                    items(AppSettings.CHATGPT_MODELS, key = { "chatgpt_${it.first}" }) { (modelId, tier) ->
-                        val selected = settings.activeProvider == AiProviderType.CHATGPT_OAUTH &&
-                            settings.chatGptModelId == modelId
-                        ModelOptionRow(
-                            title = modelId,
-                            subtitle = tier,
-                            badgeText = "READY",
-                            selected = selected,
-                            isLocal = false,
-                            testTag = "picker_chatgpt_$modelId",
-                            onClick = {
-                                onSelectModel(AiProviderType.CHATGPT_OAUTH, null, modelId)
-                                onDismiss()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp, bottom = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "CHATGPT (${settings.chatGptAccountLabel.ifBlank { "CONNECTED" }})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (fetchingModelsFor == AiProviderType.CHATGPT_OAUTH) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                IconButton(
+                                    onClick = onRefreshChatGptModels,
+                                    modifier = Modifier.size(28.dp).testTag("picker_refresh_chatgpt_btn")
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Refresh,
+                                        contentDescription = "Refresh ChatGPT models",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             }
-                        )
+                        }
+                    }
+
+                    if (liveChatGptModels.isEmpty()) {
+                        item {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { onRefreshChatGptModels() }
+                            ) {
+                                Text(
+                                    text = if (fetchingModelsFor == AiProviderType.CHATGPT_OAUTH) {
+                                        "Fetching live models from your ChatGPT account..."
+                                    } else {
+                                        "Tap to fetch available models for your ChatGPT account."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(14.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        items(liveChatGptModels, key = { "chatgpt_${it.id}" }) { option ->
+                            val selected = settings.activeProvider == AiProviderType.CHATGPT_OAUTH &&
+                                settings.chatGptModelId == option.id
+                            ModelOptionRow(
+                                title = option.displayName.ifBlank { option.id },
+                                subtitle = option.description.ifBlank { option.id },
+                                badgeText = "LIVE",
+                                selected = selected,
+                                isLocal = false,
+                                testTag = "picker_chatgpt_${option.id}",
+                                onClick = {
+                                    onSelectModel(AiProviderType.CHATGPT_OAUTH, null, option.id)
+                                    onDismiss()
+                                }
+                            )
+                        }
                     }
                 }
 
@@ -292,7 +368,7 @@ fun ModelPickerBottomSheet(
                 if (hasGemini) {
                     item {
                         ModelOptionRow(
-                            title = "Gemini · ${settings.geminiModelId}",
+                            title = "Gemini · ${settings.geminiModelId.ifBlank { "Auto" }}",
                             subtitle = "API Key",
                             badgeText = "READY",
                             selected = settings.activeProvider == AiProviderType.GEMINI_BYOK,
@@ -308,7 +384,7 @@ fun ModelPickerBottomSheet(
                 if (hasGroq) {
                     item {
                         ModelOptionRow(
-                            title = "Groq · ${settings.groqModelId}",
+                            title = "Groq · ${settings.groqModelId.ifBlank { "Auto" }}",
                             subtitle = "API Key",
                             badgeText = "READY",
                             selected = settings.activeProvider == AiProviderType.GROQ_BYOK,
@@ -353,7 +429,7 @@ fun ModelPickerBottomSheet(
                     }
                 }
             }
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(16.dp))
         }
     }
 }

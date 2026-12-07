@@ -12,15 +12,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -30,11 +34,13 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -78,6 +84,7 @@ import com.example.ui.theme.MonoFontFamily
 import com.example.ui.viewmodel.LibreSaveViewModel
 import java.util.Locale
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LedgerScreen(
     viewModel: LibreSaveViewModel,
@@ -87,6 +94,7 @@ fun LedgerScreen(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val ledger by viewModel.ledgerState.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
+    val ledgerTab by viewModel.ledgerTab.collectAsStateWithLifecycle()
     val selectedCategoryFilter by viewModel.selectedCategoryFilter.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
 
@@ -97,10 +105,22 @@ fun LedgerScreen(
     var showCustomCatDialog by remember { mutableStateOf(false) }
 
     val currency = settings.currencySymbol
+    val isNonExpenseTab = ledgerTab == 1
+    val activeGroups = if (isNonExpenseTab) ledger.nonExpenseDayGroups else ledger.dayGroups
+    val activeReviewCount = if (isNonExpenseTab) ledger.nonExpenseReviewCount else ledger.reviewCount
+    val activeCategories = remember(categories, isNonExpenseTab) {
+        if (isNonExpenseTab) {
+            categories.filter { it.type == TxType.NON_EXPENSE }
+        } else {
+            categories.filter { it.type != TxType.NON_EXPENSE }
+        }
+    }
 
     Box(modifier = modifier.fillMaxSize()) {
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .imePadding(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -152,6 +172,28 @@ fun LedgerScreen(
                 }
             }
 
+            // Segmented Tab Switcher: Spending & Income vs Non-Expenses & Transfers
+            item(key = "ledger_tab_switcher", contentType = "switcher") {
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    SegmentedButton(
+                        selected = !isNonExpenseTab,
+                        onClick = { viewModel.setLedgerTab(0) },
+                        shape = SegmentedButtonDefaults.itemShape(0, 2),
+                        modifier = Modifier.testTag("ledger_tab_spending")
+                    ) {
+                        Text("Spending (${ledger.spendingCount})", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    SegmentedButton(
+                        selected = isNonExpenseTab,
+                        onClick = { viewModel.setLedgerTab(1) },
+                        shape = SegmentedButtonDefaults.itemShape(1, 2),
+                        modifier = Modifier.testTag("ledger_tab_non_expense")
+                    ) {
+                        Text("Non-Expenses (${ledger.nonExpenseCount})", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+
             if (showSearch) {
                 item(key = "search_bar", contentType = "search") {
                     AnimatedVisibility(visible = showSearch) {
@@ -169,151 +211,196 @@ fun LedgerScreen(
                 }
             }
 
-            // Monthly Spending Cap Hero Card
-            item(key = "hero_cap", contentType = "hero") {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(24.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                    )
-                ) {
-                    Column(modifier = Modifier.padding(20.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "MONTHLY SPENDING CAP",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Surface(
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .testTag("edit_cap_chip")
-                                    .clickable { showCapDialog = true }
+            if (!isNonExpenseTab) {
+                // Monthly Spending Cap Hero Card (real EXPENSE only)
+                item(key = "hero_cap", contentType = "hero") {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(24.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                        )
+                    ) {
+                        Column(modifier = Modifier.padding(20.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                Text(
+                                    text = "MONTHLY SPENDING CAP",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .testTag("edit_cap_chip")
+                                        .clickable { showCapDialog = true }
                                 ) {
-                                    Icon(
-                                        Icons.Filled.Edit,
-                                        contentDescription = "Edit monthly cap",
-                                        modifier = Modifier.size(13.dp),
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(
-                                        text = "Cap ${formatMoney(ledger.capMinor, currency)}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = MonoFontFamily
-                                    )
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.Edit,
+                                            contentDescription = "Edit monthly cap",
+                                            modifier = Modifier.size(13.dp),
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            text = "Cap ${formatMoney(ledger.capMinor, currency)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = MonoFontFamily
+                                        )
+                                    }
                                 }
                             }
-                        }
 
-                        Spacer(Modifier.height(8.dp))
+                            Spacer(Modifier.height(8.dp))
 
-                        Text(
-                            text = formatMoney(ledger.totalSpentMinor, currency),
-                            style = MaterialTheme.typography.displayLarge,
-                            fontFamily = MonoFontFamily,
-                            color = if (ledger.capRatio > 1f) expenseColor() else MaterialTheme.colorScheme.onSurface
-                        )
-
-                        Spacer(Modifier.height(4.dp))
-
-                        Text(
-                            text = if (ledger.remainingCapMinor >= 0) {
-                                "${formatMoney(ledger.remainingCapMinor, currency)} left · ${formatMoney(ledger.dailySafeMinor, currency)}/day (${ledger.daysLeftInMonth}d left)"
-                            } else {
-                                "Over cap by ${formatMoney(-ledger.remainingCapMinor, currency)}"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (ledger.remainingCapMinor < 0) expenseColor() else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-
-                        Spacer(Modifier.height(14.dp))
-                        AnimatedCapProgressBar(ratio = ledger.capRatio)
-                        Spacer(Modifier.height(16.dp))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            SummaryPill(
-                                label = "Income",
-                                value = formatMoney(ledger.totalIncomeMinor, currency, showPlus = true),
-                                accent = incomeColor(),
-                                modifier = Modifier.weight(1f)
+                            Text(
+                                text = formatMoney(ledger.totalSpentMinor, currency),
+                                style = MaterialTheme.typography.displayLarge,
+                                fontFamily = MonoFontFamily,
+                                color = if (ledger.capRatio > 1f) expenseColor() else MaterialTheme.colorScheme.onSurface
                             )
-                            SummaryPill(
-                                label = "Net Flow",
-                                value = formatMoney(ledger.netMinor, currency, showPlus = ledger.netMinor > 0),
-                                accent = if (ledger.netMinor >= 0) incomeColor() else expenseColor(),
-                                modifier = Modifier.weight(1f)
+
+                            Spacer(Modifier.height(4.dp))
+
+                            Text(
+                                text = if (ledger.remainingCapMinor >= 0) {
+                                    "${formatMoney(ledger.remainingCapMinor, currency)} left · ${formatMoney(ledger.dailySafeMinor, currency)}/day (${ledger.daysLeftInMonth}d left)"
+                                } else {
+                                    "Over cap by ${formatMoney(-ledger.remainingCapMinor, currency)}"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (ledger.remainingCapMinor < 0) expenseColor() else MaterialTheme.colorScheme.onSurfaceVariant
                             )
+
+                            Spacer(Modifier.height(14.dp))
+                            AnimatedCapProgressBar(ratio = ledger.capRatio)
+                            Spacer(Modifier.height(16.dp))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                SummaryPill(
+                                    label = "Income",
+                                    value = formatMoney(ledger.totalIncomeMinor, currency, showPlus = true),
+                                    accent = incomeColor(),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                SummaryPill(
+                                    label = "Net Flow",
+                                    value = formatMoney(ledger.netMinor, currency, showPlus = ledger.netMinor > 0),
+                                    accent = if (ledger.netMinor >= 0) incomeColor() else expenseColor(),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
                         }
                     }
                 }
-            }
 
-            if (ledger.topCategories.isNotEmpty() && ledger.totalSpentMinor > 0L) {
-                item(key = "top_categories", contentType = "top_cats") {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(18.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                if (ledger.topCategories.isNotEmpty() && ledger.totalSpentMinor > 0L) {
+                    item(key = "top_categories", contentType = "top_cats") {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(18.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
                         ) {
-                            Text(
-                                text = "Top Categories",
-                                style = MaterialTheme.typography.titleSmall
-                            )
-                            ledger.topCategories.forEach { (catId, amt) ->
-                                val cat = ledger.categoryMap[catId]
-                                val pct = (amt.toFloat() / ledger.totalSpentMinor.toFloat()).coerceIn(0f, 1f)
-                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Text(
-                                            text = cat?.name ?: catId,
-                                            style = MaterialTheme.typography.bodySmall
-                                        )
-                                        Text(
-                                            text = "${formatMoney(amt, currency)} (${(pct * 100).toInt()}%)",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            fontFamily = MonoFontFamily,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(6.dp)
-                                            .clip(CircleShape)
-                                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                                    ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "Top Categories",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                ledger.topCategories.forEach { (catId, amt) ->
+                                    val cat = ledger.categoryMap[catId]
+                                    val pct = (amt.toFloat() / ledger.totalSpentMinor.toFloat()).coerceIn(0f, 1f)
+                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = cat?.name ?: catId,
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                            Text(
+                                                text = "${formatMoney(amt, currency)} (${(pct * 100).toInt()}%)",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontFamily = MonoFontFamily,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
                                         Box(
                                             modifier = Modifier
-                                                .fillMaxWidth(pct)
+                                                .fillMaxWidth()
                                                 .height(6.dp)
                                                 .clip(CircleShape)
-                                                .background(Color(cat?.colorHex ?: 0xFF4ADE80L))
-                                        )
+                                                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth(pct)
+                                                    .height(6.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color(cat?.colorHex ?: 0xFF4ADE80L))
+                                            )
+                                        }
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            } else {
+                // Non-Expenses & Transfers Summary Card
+                item(key = "hero_non_expense", contentType = "hero_non_expense") {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(24.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                        )
+                    ) {
+                        Column(modifier = Modifier.padding(20.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    Icons.Filled.SwapHoriz,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "NON-EXPENSES & TRANSFERS",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = formatMoney(ledger.totalNonExpenseMinor, currency),
+                                style = MaterialTheme.typography.displayMedium,
+                                fontFamily = MonoFontFamily,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Self-transfers, wallet reloads, card payments & repayments. Excluded from Monthly Spending Cap.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }
@@ -325,19 +412,21 @@ fun LedgerScreen(
                         FilterChip(
                             selected = selectedCategoryFilter == null,
                             onClick = { viewModel.setCategoryFilter(null) },
-                            label = { Text("All (${ledger.monthCount})") }
+                            label = {
+                                Text("All (${if (isNonExpenseTab) ledger.nonExpenseCount else ledger.spendingCount})")
+                            }
                         )
                     }
-                    if (ledger.reviewCount > 0) {
+                    if (activeReviewCount > 0) {
                         item(key = "review_chip") {
                             FilterChip(
                                 selected = selectedCategoryFilter == "__REVIEW__",
                                 onClick = { viewModel.setCategoryFilter("__REVIEW__") },
-                                label = { Text("Needs Review (${ledger.reviewCount})") }
+                                label = { Text("Needs Review ($activeReviewCount)") }
                             )
                         }
                     }
-                    items(categories, key = { it.id }) { cat ->
+                    items(activeCategories, key = { it.id }) { cat ->
                         FilterChip(
                             selected = selectedCategoryFilter == cat.id,
                             onClick = {
@@ -349,7 +438,7 @@ fun LedgerScreen(
                 }
             }
 
-            if (ledger.dayGroups.isEmpty()) {
+            if (activeGroups.isEmpty()) {
                 item(key = "empty_state", contentType = "empty") {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -364,11 +453,19 @@ fun LedgerScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
-                                text = "No transactions for ${ledger.monthLabel}",
+                                text = if (isNonExpenseTab) {
+                                    "No transfers or non-expenses for ${ledger.monthLabel}"
+                                } else {
+                                    "No transactions for ${ledger.monthLabel}"
+                                },
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = "Add an entry manually or import a CSV/PDF statement.",
+                                text = if (isNonExpenseTab) {
+                                    "Self-transfers, wallet reloads, card payments & repayments show up here automatically."
+                                } else {
+                                    "Add an entry manually or import CSV/PDF statements."
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -398,8 +495,8 @@ fun LedgerScreen(
                     }
                 }
             } else {
-                ledger.dayGroups.forEach { group ->
-                    item(key = "header_${group.header}", contentType = "day_header") {
+                activeGroups.forEach { group ->
+                    item(key = "header_${if (isNonExpenseTab) "ne_" else ""}${group.header}", contentType = "day_header") {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -412,7 +509,11 @@ fun LedgerScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Text(
-                                text = formatMoney(group.dayNetMinor, currency, showPlus = group.dayNetMinor > 0),
+                                text = if (isNonExpenseTab) {
+                                    formatMoney(group.dayNetMinor, currency)
+                                } else {
+                                    formatMoney(group.dayNetMinor, currency, showPlus = group.dayNetMinor > 0)
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 fontFamily = MonoFontFamily,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -456,10 +557,11 @@ fun LedgerScreen(
     if (showEntrySheet) {
         TransactionEditorSheet(
             existing = editingTx,
+            defaultType = if (isNonExpenseTab) TxType.NON_EXPENSE else TxType.EXPENSE,
             categories = categories,
             currency = currency,
             onDismiss = { showEntrySheet = false },
-            onSave = { amount, type, merchant, catId, note, ts ->
+            onSave = { amount, type, merchant, catId, note, ts, saveRule ->
                 viewModel.saveTransaction(
                     existingId = editingTx?.id,
                     amountMajor = amount,
@@ -467,7 +569,8 @@ fun LedgerScreen(
                     merchant = merchant,
                     categoryId = catId,
                     note = note,
-                    timestampMillis = ts
+                    timestampMillis = ts,
+                    saveAsRule = saveRule
                 )
                 showEntrySheet = false
             },
@@ -542,6 +645,7 @@ private fun TransactionRowCard(
     onClick: () -> Unit
 ) {
     val isIncome = tx.type == TxType.INCOME
+    val isNonExpense = tx.type == TxType.NON_EXPENSE
     val accent = Color(category?.colorHex ?: 0xFF64748BL)
     val verticalPad = if (compact) 8.dp else 12.dp
 
@@ -615,11 +719,19 @@ private fun TransactionRowCard(
             }
             Spacer(Modifier.width(8.dp))
             Text(
-                text = if (isIncome) formatMoney(tx.amountMinor, currency, showPlus = true) else "-${formatMoney(tx.amountMinor, currency)}",
+                text = when {
+                    isIncome -> formatMoney(tx.amountMinor, currency, showPlus = true)
+                    isNonExpense -> formatMoney(tx.amountMinor, currency)
+                    else -> "-${formatMoney(tx.amountMinor, currency)}"
+                },
                 style = MaterialTheme.typography.titleMedium,
                 fontFamily = MonoFontFamily,
                 fontWeight = FontWeight.Bold,
-                color = if (isIncome) incomeColor() else MaterialTheme.colorScheme.onSurface
+                color = when {
+                    isIncome -> incomeColor()
+                    isNonExpense -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurface
+                }
             )
         }
     }
@@ -629,14 +741,15 @@ private fun TransactionRowCard(
 @Composable
 private fun TransactionEditorSheet(
     existing: TransactionEntity?,
+    defaultType: String,
     categories: List<CategoryEntity>,
     currency: String,
     onDismiss: () -> Unit,
-    onSave: (Double, String, String, String, String, Long) -> Unit,
+    onSave: (Double, String, String, String, String, Long, Boolean) -> Unit,
     onDelete: (Long) -> Unit,
     onRequestNewCategory: () -> Unit
 ) {
-    var txType by remember { mutableStateOf(existing?.type ?: TxType.EXPENSE) }
+    var txType by remember { mutableStateOf(existing?.type ?: defaultType) }
     var amountText by remember {
         mutableStateOf(
             if (existing != null) String.format(Locale.US, "%.2f", existing.amountMinor / 100.0) else ""
@@ -644,8 +757,15 @@ private fun TransactionEditorSheet(
     }
     var merchant by remember { mutableStateOf(existing?.merchant ?: "") }
     var note by remember { mutableStateOf(existing?.note ?: "") }
+    var saveAsRule by remember { mutableStateOf(false) }
     var selectedCatId by remember {
-        mutableStateOf(existing?.categoryId ?: if (txType == TxType.INCOME) "salary" else "food")
+        mutableStateOf(
+            existing?.categoryId ?: when (txType) {
+                TxType.INCOME -> "salary"
+                TxType.NON_EXPENSE -> "transfer"
+                else -> "food"
+            }
+        )
     }
 
     val filteredCats = remember(categories, txType) {
@@ -659,6 +779,9 @@ private fun TransactionEditorSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -690,9 +813,9 @@ private fun TransactionEditorSheet(
                             selectedCatId = "food"
                         }
                     },
-                    shape = SegmentedButtonDefaults.itemShape(0, 2),
+                    shape = SegmentedButtonDefaults.itemShape(0, 3),
                     modifier = Modifier.testTag("type_expense_btn")
-                ) { Text("Expense") }
+                ) { Text("Expense", maxLines = 1) }
                 SegmentedButton(
                     selected = txType == TxType.INCOME,
                     onClick = {
@@ -701,9 +824,20 @@ private fun TransactionEditorSheet(
                             selectedCatId = "salary"
                         }
                     },
-                    shape = SegmentedButtonDefaults.itemShape(1, 2),
+                    shape = SegmentedButtonDefaults.itemShape(1, 3),
                     modifier = Modifier.testTag("type_income_btn")
-                ) { Text("Income") }
+                ) { Text("Income", maxLines = 1) }
+                SegmentedButton(
+                    selected = txType == TxType.NON_EXPENSE,
+                    onClick = {
+                        txType = TxType.NON_EXPENSE
+                        if (categories.none { it.id == selectedCatId && it.type == TxType.NON_EXPENSE }) {
+                            selectedCatId = "transfer"
+                        }
+                    },
+                    shape = SegmentedButtonDefaults.itemShape(2, 3),
+                    modifier = Modifier.testTag("type_non_expense_btn")
+                ) { Text("Transfer", maxLines = 1) }
             }
 
             OutlinedTextField(
@@ -758,6 +892,22 @@ private fun TransactionEditorSheet(
                 modifier = Modifier.fillMaxWidth()
             )
 
+            if (existing != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { saveAsRule = !saveAsRule }
+                ) {
+                    Checkbox(checked = saveAsRule, onCheckedChange = { saveAsRule = it })
+                    Text(
+                        text = "Remember rule for future matching transactions",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
             Button(
                 onClick = {
                     val amt = amountText.toDoubleOrNull() ?: return@Button
@@ -768,7 +918,8 @@ private fun TransactionEditorSheet(
                             merchant.ifBlank { filteredCats.firstOrNull { it.id == selectedCatId }?.name ?: "Entry" },
                             selectedCatId,
                             note,
-                            existing?.timestampMillis ?: System.currentTimeMillis()
+                            existing?.timestampMillis ?: System.currentTimeMillis(),
+                            saveAsRule
                         )
                     }
                 },
@@ -780,7 +931,7 @@ private fun TransactionEditorSheet(
             ) {
                 Text(if (existing == null) "Save to Ledger" else "Update Entry")
             }
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(12.dp))
         }
     }
 }
@@ -834,9 +985,10 @@ private fun CustomCategoryDialog(
                     label = { Text("Category Name") },
                     singleLine = true
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(selected = type == TxType.EXPENSE, onClick = { type = TxType.EXPENSE }, label = { Text("Expense") })
                     FilterChip(selected = type == TxType.INCOME, onClick = { type = TxType.INCOME }, label = { Text("Income") })
+                    FilterChip(selected = type == TxType.NON_EXPENSE, onClick = { type = TxType.NON_EXPENSE }, label = { Text("Transfer") })
                 }
             }
         },

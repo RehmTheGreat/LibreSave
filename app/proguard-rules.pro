@@ -15,10 +15,11 @@
 -keep @androidx.room.Entity class * { *; }
 -keep @androidx.room.Dao class * { *; }
 
-# Android Manifest Services & Receivers
+# Android Manifest Services, Receivers & Workers
 -keep class com.example.LibreSaveApplication { *; }
 -keep class com.example.capture.BankNotificationListenerService { *; }
 -keep class com.example.capture.BankSmsReceiver { *; }
+-keep class com.example.updater.UpdateCheckWorker { *; }
 
 # OkHttp
 -dontwarn okhttp3.**

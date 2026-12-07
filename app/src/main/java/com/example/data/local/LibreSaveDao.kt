@@ -7,6 +7,8 @@ import androidx.room.Query
 import androidx.room.Update
 import com.example.data.model.CategoryEntity
 import com.example.data.model.ChatMessageEntity
+import com.example.data.model.ClassificationMemoryEntity
+import com.example.data.model.IgnoredAlertRuleEntity
 import com.example.data.model.LocalModelEntity
 import com.example.data.model.MerchantRuleEntity
 import com.example.data.model.RawAlertEntity
@@ -44,6 +46,20 @@ interface TransactionDao {
 
     @Query("UPDATE transactions SET categoryId = :categoryId, merchant = :displayMerchant, needsReview = 0 WHERE LOWER(merchant) LIKE '%' || LOWER(:pattern) || '%' OR LOWER(rawDescription) LIKE '%' || LOWER(:pattern) || '%'")
     suspend fun recategorizeByPattern(pattern: String, displayMerchant: String, categoryId: String): Int
+
+    @Query("UPDATE transactions SET categoryId = :categoryId, merchant = :displayMerchant, type = :txType, needsReview = 0 WHERE LOWER(merchant) LIKE '%' || LOWER(:pattern) || '%' OR LOWER(rawDescription) LIKE '%' || LOWER(:pattern) || '%'")
+    suspend fun recategorizeAndRetypeByPattern(
+        pattern: String,
+        displayMerchant: String,
+        categoryId: String,
+        txType: String
+    ): Int
+
+    @Query("UPDATE transactions SET type = :txType, categoryId = :categoryId, needsReview = 0 WHERE id = :id")
+    suspend fun updateTypeAndCategory(id: Long, txType: String, categoryId: String): Int
+
+    @Query("DELETE FROM transactions WHERE LOWER(merchant) LIKE '%' || LOWER(:pattern) || '%' OR LOWER(rawDescription) LIKE '%' || LOWER(:pattern) || '%' OR LOWER(note) LIKE '%' || LOWER(:pattern) || '%'")
+    suspend fun deleteMatchingPattern(pattern: String): Int
 
     @Query("DELETE FROM transactions WHERE id = :id")
     suspend fun deleteById(id: Long)
@@ -91,6 +107,48 @@ interface MerchantRuleDao {
     suspend fun deleteById(id: Long)
 
     @Query("DELETE FROM merchant_rules")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface ClassificationMemoryDao {
+    @Query("SELECT * FROM classification_memories ORDER BY createdAt DESC")
+    fun observeAll(): Flow<List<ClassificationMemoryEntity>>
+
+    @Query("SELECT * FROM classification_memories ORDER BY createdAt DESC")
+    suspend fun getAllOnce(): List<ClassificationMemoryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(memory: ClassificationMemoryEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(memories: List<ClassificationMemoryEntity>)
+
+    @Query("DELETE FROM classification_memories WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM classification_memories")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface IgnoredAlertRuleDao {
+    @Query("SELECT * FROM ignored_alert_rules ORDER BY createdAt DESC")
+    fun observeAll(): Flow<List<IgnoredAlertRuleEntity>>
+
+    @Query("SELECT * FROM ignored_alert_rules ORDER BY LENGTH(normalizedPattern) DESC")
+    suspend fun getAllOnce(): List<IgnoredAlertRuleEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(rule: IgnoredAlertRuleEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(rules: List<IgnoredAlertRuleEntity>)
+
+    @Query("DELETE FROM ignored_alert_rules WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM ignored_alert_rules")
     suspend fun deleteAll()
 }
 
@@ -143,6 +201,9 @@ interface LocalModelDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(models: List<LocalModelEntity>)
+
+    @Query("UPDATE local_models SET downloadUrl = :downloadUrl WHERE id = :id")
+    suspend fun updateDownloadUrl(id: String, downloadUrl: String)
 
     @Query("UPDATE local_models SET status = :status, progressPercent = :progress, localFilePath = :filePath, fileSizeBytes = :sizeBytes WHERE id = :id")
     suspend fun updateDownloadState(

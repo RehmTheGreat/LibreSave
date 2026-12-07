@@ -5,11 +5,13 @@ import com.example.ai.AiProviderRouter
 import com.example.ai.ChatGptOAuthManager
 import com.example.ai.FinancialAgentEngine
 import com.example.ai.LocalModelManager
+import com.example.ai.ModelCatalogFetcher
 import com.example.capture.AlertIngestionManager
 import com.example.data.local.LibreSaveDatabase
 import com.example.data.prefs.AppSettingsRepository
 import com.example.data.repository.LedgerRepository
 import com.example.data.sync.ServerBackupClient
+import com.example.updater.AppUpdateManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -33,9 +35,13 @@ class LibreSaveApplication : Application() {
         private set
     lateinit var chatGptOAuthManager: ChatGptOAuthManager
         private set
+    lateinit var modelCatalogFetcher: ModelCatalogFetcher
+        private set
     lateinit var aiProviderRouter: AiProviderRouter
         private set
     lateinit var financialAgentEngine: FinancialAgentEngine
+        private set
+    lateinit var appUpdateManager: AppUpdateManager
         private set
 
     override fun onCreate() {
@@ -47,11 +53,20 @@ class LibreSaveApplication : Application() {
         alertIngestionManager = AlertIngestionManager(ledgerRepository)
         localModelManager = LocalModelManager(this, ledgerRepository)
         chatGptOAuthManager = ChatGptOAuthManager(settingsRepository)
-        aiProviderRouter = AiProviderRouter(ledgerRepository, localModelManager, chatGptOAuthManager)
+        modelCatalogFetcher = ModelCatalogFetcher(settingsRepository, chatGptOAuthManager)
+        aiProviderRouter = AiProviderRouter(
+            repository = ledgerRepository,
+            localModelManager = localModelManager,
+            chatGptOAuthManager = chatGptOAuthManager,
+            modelCatalogFetcher = modelCatalogFetcher
+        )
         financialAgentEngine = FinancialAgentEngine(ledgerRepository, settingsRepository, aiProviderRouter)
+        appUpdateManager = AppUpdateManager(this, settingsRepository)
 
         appScope.launch {
             ledgerRepository.ensureSeeded()
+            val settings = settingsRepository.getSettingsOnce()
+            appUpdateManager.schedulePeriodicChecks(settings.autoCheckUpdates)
         }
     }
 }

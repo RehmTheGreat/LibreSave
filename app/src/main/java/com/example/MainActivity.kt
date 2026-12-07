@@ -27,6 +27,8 @@ import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SyncAlt
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -41,6 +43,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -57,6 +60,8 @@ import com.example.ui.screens.LedgerScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.LibreSaveTheme
 import com.example.ui.viewmodel.LibreSaveViewModel
+import com.example.updater.AppUpdateManager
+import com.example.updater.AppUpdateState
 
 private data class NavTab(
     val label: String,
@@ -68,10 +73,12 @@ private data class NavTab(
 class MainActivity : ComponentActivity() {
 
     private val viewModel: LibreSaveViewModel by viewModels()
+    private val openUpdatesSignal = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleLaunchIntent(intent)
 
         setContent {
             val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -81,7 +88,11 @@ class MainActivity : ComponentActivity() {
                 amoledBlack = settings.amoledBlack,
                 accentPalette = settings.accentPalette
             ) {
-                LibreSaveRoot(viewModel = viewModel)
+                LibreSaveRoot(
+                    viewModel = viewModel,
+                    openUpdatesSignal = openUpdatesSignal.value,
+                    onOpenUpdatesHandled = { openUpdatesSignal.value = false }
+                )
             }
         }
     }
@@ -89,6 +100,14 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
+    private fun handleLaunchIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(AppUpdateManager.EXTRA_OPEN_UPDATES, false) == true) {
+            openUpdatesSignal.value = true
+            intent.removeExtra(AppUpdateManager.EXTRA_OPEN_UPDATES)
+        }
     }
 
     override fun onStop() {
@@ -98,7 +117,11 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun LibreSaveRoot(viewModel: LibreSaveViewModel) {
+private fun LibreSaveRoot(
+    viewModel: LibreSaveViewModel,
+    openUpdatesSignal: Boolean,
+    onOpenUpdatesHandled: () -> Unit
+) {
     val tabs = remember {
         listOf(
             NavTab("Ledger", Icons.Filled.AccountBalanceWallet, Icons.Outlined.AccountBalanceWallet, "nav_ledger"),
@@ -109,8 +132,25 @@ private fun LibreSaveRoot(viewModel: LibreSaveViewModel) {
     }
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var openUpdatesInSettings by rememberSaveable { mutableStateOf(false) }
     val syncState by viewModel.syncState.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val hasUpdateBadge = updateState is AppUpdateState.UpdateAvailable ||
+        updateState is AppUpdateState.ReadyToInstall
+
+    LaunchedEffect(Unit) {
+        viewModel.checkForUpdates(manual = false)
+    }
+
+    LaunchedEffect(openUpdatesSignal) {
+        if (openUpdatesSignal) {
+            selectedTab = 3
+            openUpdatesInSettings = true
+            onOpenUpdatesHandled()
+        }
+    }
 
     LaunchedEffect(selectedTab) {
         viewModel.onTabChanged(selectedTab)
@@ -151,9 +191,10 @@ private fun LibreSaveRoot(viewModel: LibreSaveViewModel) {
                                 selected = selectedTab == index,
                                 onClick = { selectedTab = index },
                                 icon = {
-                                    Icon(
-                                        imageVector = if (selectedTab == index) tab.selectedIcon else tab.unselectedIcon,
-                                        contentDescription = tab.label
+                                    NavTabIcon(
+                                        tab = tab,
+                                        selected = selectedTab == index,
+                                        showDot = index == 3 && hasUpdateBadge
                                     )
                                 },
                                 label = { Text(tab.label) },
@@ -170,6 +211,8 @@ private fun LibreSaveRoot(viewModel: LibreSaveViewModel) {
                         TabContent(
                             selectedTab = selectedTab,
                             viewModel = viewModel,
+                            openUpdatesInSettings = openUpdatesInSettings,
+                            onUpdatesOpened = { openUpdatesInSettings = false },
                             onSwitchTab = { selectedTab = it },
                             modifier = Modifier.widthIn(max = 760.dp)
                         )
@@ -177,7 +220,9 @@ private fun LibreSaveRoot(viewModel: LibreSaveViewModel) {
                 }
             }
         } else {
-            val showBottomBar = !(selectedTab == 2 && isImeVisible)
+            // Hide bottom NavigationBar whenever the soft keyboard is visible on ANY tab
+            // so bottom textboxes across Settings, Import, Ledger, and Agent are never covered.
+            val showBottomBar = !isImeVisible
             Scaffold(
                 contentWindowInsets = WindowInsets.systemBars,
                 snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -190,9 +235,10 @@ private fun LibreSaveRoot(viewModel: LibreSaveViewModel) {
                                     selected = selectedTab == index,
                                     onClick = { selectedTab = index },
                                     icon = {
-                                        Icon(
-                                            imageVector = if (selectedTab == index) tab.selectedIcon else tab.unselectedIcon,
-                                            contentDescription = tab.label
+                                        NavTabIcon(
+                                            tab = tab,
+                                            selected = selectedTab == index,
+                                            showDot = index == 3 && hasUpdateBadge
                                         )
                                     },
                                     label = { Text(tab.label) },
@@ -206,6 +252,8 @@ private fun LibreSaveRoot(viewModel: LibreSaveViewModel) {
                 TabContent(
                     selectedTab = selectedTab,
                     viewModel = viewModel,
+                    openUpdatesInSettings = openUpdatesInSettings,
+                    onUpdatesOpened = { openUpdatesInSettings = false },
                     onSwitchTab = { selectedTab = it },
                     modifier = Modifier
                         .padding(innerPadding)
@@ -217,9 +265,32 @@ private fun LibreSaveRoot(viewModel: LibreSaveViewModel) {
 }
 
 @Composable
+private fun NavTabIcon(
+    tab: NavTab,
+    selected: Boolean,
+    showDot: Boolean
+) {
+    if (showDot) {
+        BadgedBox(badge = { Badge() }) {
+            Icon(
+                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                contentDescription = tab.label
+            )
+        }
+    } else {
+        Icon(
+            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+            contentDescription = tab.label
+        )
+    }
+}
+
+@Composable
 private fun TabContent(
     selectedTab: Int,
     viewModel: LibreSaveViewModel,
+    openUpdatesInSettings: Boolean,
+    onUpdatesOpened: () -> Unit,
     onSwitchTab: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -231,6 +302,7 @@ private fun TabContent(
         )
         1 -> ImportSyncScreen(
             viewModel = viewModel,
+            onNavigateToSettings = { onSwitchTab(3) },
             modifier = modifier
         )
         2 -> AgentScreen(
@@ -240,6 +312,8 @@ private fun TabContent(
         )
         else -> SettingsScreen(
             viewModel = viewModel,
+            openUpdatesRequest = openUpdatesInSettings,
+            onUpdatesRequestHandled = onUpdatesOpened,
             modifier = modifier
         )
     }

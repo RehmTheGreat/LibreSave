@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -43,13 +44,20 @@ sealed interface LocalEngineState {
 }
 
 /**
+ * Real-time in-memory download progress state so download cards transition instantly
+ * (Connecting -> Resolving -> Downloading MB/MB -> Verifying) with zero flicker or delay.
+ */
+data class ModelDownloadLiveState(
+    val modelId: String,
+    val stage: String,
+    val progressPercent: Int = 0,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val indeterminate: Boolean = true
+)
+
+/**
  * Embedded native Android GGUF inference engine powered by llamacpp-kotlin (ARM64 dotprod/i8mm).
- *
- * Features:
- * - Zero-config 1-tap download of uncensored/heretic 4-bit GGUF presets via HuggingFace Tree API
- * - Direct .gguf file import via Android Storage Access Framework
- * - Automatic battery-saving lifecycle: loads lazily on demand and unloads native context
- *   after an idle timer or when leaving the Agent / backgrounding the app.
  */
 class LocalModelManager(
     private val context: Context,
@@ -57,7 +65,8 @@ class LocalModelManager(
 ) {
     private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val engineMutex = Mutex()
-    private val activeDownloads = ConcurrentHashMap<String, Call>()
+    private val activeCalls = ConcurrentHashMap<String, Call>()
+    private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
@@ -83,56 +92,131 @@ class LocalModelManager(
     private val _engineState = MutableStateFlow<LocalEngineState>(LocalEngineState.Standby)
     val engineState: StateFlow<LocalEngineState> = _engineState.asStateFlow()
 
+    private val _activeDownloads = MutableStateFlow<Map<String, ModelDownloadLiveState>>(emptyMap())
+    val activeDownloads: StateFlow<Map<String, ModelDownloadLiveState>> = _activeDownloads.asStateFlow()
+
     private fun modelsDir(): File = File(context.filesDir, "gguf_models").apply { mkdirs() }
+
+    private fun setLiveDownload(modelId: String, state: ModelDownloadLiveState) {
+        _activeDownloads.update { it + (modelId to state) }
+    }
+
+    private fun clearLiveDownload(modelId: String) {
+        _activeDownloads.update { it - modelId }
+    }
 
     /**
      * Resolves the best 4-bit Q4_K_M .gguf artifact from HuggingFace automatically and downloads it.
+     * Updates in-memory StateFlow immediately so UI never flickers or reverts buttons.
      */
-    suspend fun downloadPresetModel(model: LocalModelEntity): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
-            repository.updateLocalModelDownload(
-                id = model.id,
-                status = ModelDownloadStatus.DOWNLOADING,
-                progress = 1,
-                filePath = "",
-                sizeBytes = 0L
+    suspend fun downloadPresetModel(model: LocalModelEntity): Result<File> {
+        if (_activeDownloads.value.containsKey(model.id)) {
+            return Result.failure(IllegalStateException("${model.displayName} is already downloading."))
+        }
+        cancelledIds.remove(model.id)
+        setLiveDownload(
+            model.id,
+            ModelDownloadLiveState(
+                modelId = model.id,
+                stage = "Connecting to HuggingFace...",
+                progressPercent = 0,
+                indeterminate = true
             )
+        )
 
-            val resolved = resolveHuggingFaceGguf(model)
-            val safeFileName = resolved.fileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-            val targetFile = File(modelsDir(), safeFileName)
-            val tmpFile = File(modelsDir(), "$safeFileName.part")
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                repository.updateLocalModelDownload(
+                    id = model.id,
+                    status = ModelDownloadStatus.DOWNLOADING,
+                    progress = 0,
+                    filePath = "",
+                    sizeBytes = 0L
+                )
 
-            repository.upsertLocalModel(model.copy(downloadUrl = resolved.downloadUrl))
+                val resolved = resolveHuggingFaceGguf(model)
+                if (model.id in cancelledIds) throw CancellationException("Download cancelled")
 
-            try {
-                val req = Request.Builder()
-                    .url(resolved.downloadUrl)
-                    .header("User-Agent", "LibreSave-Android/0.1.1")
-                    .get()
-                    .build()
-                val call = httpClient.newCall(req)
-                activeDownloads[model.id] = call
+                val safeFileName = resolved.fileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val targetFile = File(modelsDir(), safeFileName)
+                val tmpFile = File(modelsDir(), "$safeFileName.part")
 
-                call.execute().use { resp ->
-                    if (!resp.isSuccessful) error("Download failed (HTTP ${resp.code})")
-                    val body = resp.body ?: error("Empty download response")
-                    val totalBytes = body.contentLength().takeIf { it > 0L } ?: resolved.expectedBytes
-                    var downloaded = 0L
-                    var lastReportedPct = 1
+                // Scoped URL-only update (never overwrite status with stale LocalModelEntity copy!)
+                repository.updateLocalModelDownloadUrl(model.id, resolved.downloadUrl)
 
-                    body.byteStream().use { input ->
-                        FileOutputStream(tmpFile).use { output ->
-                            val buf = ByteArray(128 * 1024)
-                            while (true) {
-                                val read = input.read(buf)
-                                if (read == -1) break
-                                output.write(buf, 0, read)
-                                downloaded += read
-                                if (totalBytes > 0L) {
-                                    val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(1, 99)
-                                    if (pct - lastReportedPct >= 2) {
-                                        lastReportedPct = pct
+                setLiveDownload(
+                    model.id,
+                    ModelDownloadLiveState(
+                        modelId = model.id,
+                        stage = "Starting ${resolved.fileName}...",
+                        progressPercent = 0,
+                        downloadedBytes = 0L,
+                        totalBytes = resolved.expectedBytes,
+                        indeterminate = resolved.expectedBytes <= 0L
+                    )
+                )
+
+                try {
+                    val req = Request.Builder()
+                        .url(resolved.downloadUrl)
+                        .header("User-Agent", "LibreSave-Android/0.2")
+                        .get()
+                        .build()
+                    val call = httpClient.newCall(req)
+                    activeCalls[model.id] = call
+
+                    call.execute().use { resp ->
+                        if (!resp.isSuccessful) error("Download failed (HTTP ${resp.code})")
+                        val body = resp.body ?: error("Empty download response")
+                        val totalBytes = body.contentLength().takeIf { it > 0L } ?: resolved.expectedBytes
+                        var downloaded = 0L
+                        var lastUiUpdateMs = 0L
+                        var lastDbPct = 0
+
+                        setLiveDownload(
+                            model.id,
+                            ModelDownloadLiveState(
+                                modelId = model.id,
+                                stage = "Downloading...",
+                                progressPercent = 0,
+                                downloadedBytes = 0L,
+                                totalBytes = totalBytes,
+                                indeterminate = totalBytes <= 0L
+                            )
+                        )
+
+                        body.byteStream().use { input ->
+                            FileOutputStream(tmpFile).use { output ->
+                                val buf = ByteArray(128 * 1024)
+                                while (true) {
+                                    if (model.id in cancelledIds) throw CancellationException("Download cancelled")
+                                    val read = input.read(buf)
+                                    if (read == -1) break
+                                    output.write(buf, 0, read)
+                                    downloaded += read
+
+                                    val nowMs = System.currentTimeMillis()
+                                    val pct = if (totalBytes > 0L) {
+                                        ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                                    } else {
+                                        0
+                                    }
+                                    if (nowMs - lastUiUpdateMs >= 200L) {
+                                        lastUiUpdateMs = nowMs
+                                        setLiveDownload(
+                                            model.id,
+                                            ModelDownloadLiveState(
+                                                modelId = model.id,
+                                                stage = "Downloading...",
+                                                progressPercent = pct,
+                                                downloadedBytes = downloaded,
+                                                totalBytes = totalBytes,
+                                                indeterminate = totalBytes <= 0L
+                                            )
+                                        )
+                                    }
+                                    if (totalBytes > 0L && pct - lastDbPct >= 5) {
+                                        lastDbPct = pct
                                         repository.updateLocalModelDownload(
                                             id = model.id,
                                             status = ModelDownloadStatus.DOWNLOADING,
@@ -144,48 +228,65 @@ class LocalModelManager(
                                 }
                             }
                         }
-                    }
 
-                    require(isValidGgufHeader(tmpFile)) {
-                        "Downloaded file is not a valid GGUF model."
-                    }
+                        setLiveDownload(
+                            model.id,
+                            ModelDownloadLiveState(
+                                modelId = model.id,
+                                stage = "Verifying GGUF...",
+                                progressPercent = 99,
+                                downloadedBytes = downloaded,
+                                totalBytes = totalBytes.coerceAtLeast(downloaded),
+                                indeterminate = true
+                            )
+                        )
 
-                    if (targetFile.exists()) targetFile.delete()
-                    if (!tmpFile.renameTo(targetFile)) {
-                        tmpFile.copyTo(targetFile, overwrite = true)
-                        tmpFile.delete()
-                    }
+                        require(isValidGgufHeader(tmpFile)) {
+                            "Downloaded file is not a valid GGUF model."
+                        }
 
+                        if (targetFile.exists()) targetFile.delete()
+                        if (!tmpFile.renameTo(targetFile)) {
+                            tmpFile.copyTo(targetFile, overwrite = true)
+                            tmpFile.delete()
+                        }
+
+                        repository.updateLocalModelDownload(
+                            id = model.id,
+                            status = ModelDownloadStatus.READY,
+                            progress = 100,
+                            filePath = targetFile.absolutePath,
+                            sizeBytes = targetFile.length()
+                        )
+                        targetFile
+                    }
+                } catch (e: Exception) {
+                    tmpFile.delete()
+                    val cancelled = e is CancellationException || model.id in cancelledIds || callWasCancelled(model.id)
                     repository.updateLocalModelDownload(
                         id = model.id,
-                        status = ModelDownloadStatus.READY,
-                        progress = 100,
-                        filePath = targetFile.absolutePath,
-                        sizeBytes = targetFile.length()
+                        status = if (cancelled) ModelDownloadStatus.NOT_DOWNLOADED else ModelDownloadStatus.ERROR,
+                        progress = 0,
+                        filePath = "",
+                        sizeBytes = 0L
                     )
-                    targetFile
+                    if (cancelled) throw CancellationException("Download cancelled")
+                    throw e
                 }
-            } catch (e: Exception) {
-                tmpFile.delete()
-                val cancelled = e is CancellationException || callWasCancelled(model.id)
-                repository.updateLocalModelDownload(
-                    id = model.id,
-                    status = if (cancelled) ModelDownloadStatus.NOT_DOWNLOADED else ModelDownloadStatus.ERROR,
-                    progress = 0,
-                    filePath = "",
-                    sizeBytes = 0L
-                )
-                throw e
-            } finally {
-                activeDownloads.remove(model.id)
+            }.also {
+                activeCalls.remove(model.id)
+                cancelledIds.remove(model.id)
+                clearLiveDownload(model.id)
             }
         }
     }
 
-    private fun callWasCancelled(modelId: String): Boolean = activeDownloads[modelId]?.isCanceled() == true
+    private fun callWasCancelled(modelId: String): Boolean = activeCalls[modelId]?.isCanceled() == true
 
     fun cancelDownload(modelId: String) {
-        activeDownloads.remove(modelId)?.cancel()
+        cancelledIds.add(modelId)
+        activeCalls.remove(modelId)?.cancel()
+        clearLiveDownload(modelId)
         lifecycleScope.launch {
             repository.updateLocalModelDownload(
                 id = modelId,
@@ -461,14 +562,25 @@ class LocalModelManager(
 
         var lastError: String? = null
         for (repo in candidateRepos) {
+            if (model.id in cancelledIds) throw CancellationException("Download cancelled")
             try {
+                setLiveDownload(
+                    model.id,
+                    ModelDownloadLiveState(
+                        modelId = model.id,
+                        stage = "Resolving 4-bit GGUF...",
+                        indeterminate = true
+                    )
+                )
                 val treeUrl = "https://huggingface.co/api/models/$repo/tree/main"
                 val req = Request.Builder()
                     .url(treeUrl)
-                    .header("User-Agent", "LibreSave-Android/0.1.1")
+                    .header("User-Agent", "LibreSave-Android/0.2")
                     .get()
                     .build()
-                httpClient.newCall(req).execute().use { resp ->
+                val call = httpClient.newCall(req)
+                activeCalls[model.id] = call
+                call.execute().use { resp ->
                     if (!resp.isSuccessful) {
                         lastError = "Repo $repo HTTP ${resp.code}"
                         return@use
@@ -502,6 +614,7 @@ class LocalModelManager(
                     )
                 }
             } catch (e: Exception) {
+                if (e is CancellationException || model.id in cancelledIds) throw CancellationException("Download cancelled")
                 lastError = e.localizedMessage
             }
         }

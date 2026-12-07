@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,8 +30,10 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material.icons.filled.TableChart
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -79,6 +82,7 @@ import com.example.ui.viewmodel.LibreSaveViewModel
 @Composable
 fun ImportSyncScreen(
     viewModel: LibreSaveViewModel,
+    onNavigateToSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -91,11 +95,12 @@ fun ImportSyncScreen(
     var subTab by remember { mutableIntStateOf(0) } // 0 = Statements, 1 = Auto-Capture
     var showAppPicker by remember { mutableStateOf(false) }
 
-    val csvPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) viewModel.importCsvStatement(uri)
+    // Multi-file selection so users can dump multiple CSV or PDF statements in one action
+    val csvPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) viewModel.importCsvStatements(uris)
     }
-    val pdfPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) viewModel.importPdfStatement(uri)
+    val pdfPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) viewModel.importPdfStatements(uris)
     }
 
     var smsGranted by remember {
@@ -113,13 +118,15 @@ fun ImportSyncScreen(
     var notifEnabled by remember { mutableStateOf(BankNotificationListenerService.isEnabled(context)) }
 
     var testSourceType by remember { mutableStateOf("SMS") }
-    var testSender by remember { mutableStateOf("BANK-ALERT") }
+    var testSender by remember { mutableStateOf("MEEZAN-BANK") }
     var testMessage by remember {
-        mutableStateOf("Your card ending 4821 was debited for $42.80 at TRADER JOES #114 on 12/07.")
+        mutableStateOf("PKR 1,450.00 debited from A/C ending 4821 at FOODPANDA PK on 12/07. Avail Bal PKR 32,000.")
     }
 
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier
+            .fillMaxSize()
+            .imePadding(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -127,7 +134,7 @@ fun ImportSyncScreen(
             Text("Import & Auto-Capture", style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "Import CSV/PDF statements once with AI clarification, then let bank notifications & SMS keep LibreSave updated automatically.",
+                text = "Dump one or multiple bank CSV/PDF statements, or capture live bank alerts & SMS automatically.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -152,13 +159,13 @@ fun ImportSyncScreen(
         }
 
         if (subTab == 0) {
-            // CSV / PDF Picker Card
+            // Multi-File CSV / PDF Picker Card
             item {
                 SectionCard {
                     Text("Bank Statement Import", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Active classifier: ${viewModel.activeModelBadge(settings)}. Cryptic narrations are grouped and clarified interactively so future imports auto-classify.",
+                        text = "Supports global, Pakistani, Indian & wallet CSVs. Select multiple files at once — any non-standard CSV falls back to your configured AI.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -173,7 +180,7 @@ fun ImportSyncScreen(
                         ) {
                             Icon(Icons.Filled.TableChart, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Import CSV")
+                            Text("Import CSVs")
                         }
                         FilledTonalButton(
                             onClick = { pdfPicker.launch(arrayOf("application/pdf")) },
@@ -181,7 +188,7 @@ fun ImportSyncScreen(
                         ) {
                             Icon(Icons.Filled.Description, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Import PDF")
+                            Text("Import PDFs")
                         }
                     }
 
@@ -191,6 +198,31 @@ fun ImportSyncScreen(
                         Spacer(Modifier.height(6.dp))
                         Text(importState.statusText, style = MaterialTheme.typography.bodySmall)
                     }
+
+                    if (importState.fileReports.isNotEmpty() && !importState.isProcessing) {
+                        Spacer(Modifier.height(10.dp))
+                        importState.fileReports.forEach { rep ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 2.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = rep.fileName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "${rep.parsedRows} rows · ${rep.method}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = MonoFontFamily,
+                                    color = if (rep.parsedRows > 0) incomeColor() else MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+
                     importState.errorText?.let { err ->
                         Spacer(Modifier.height(10.dp))
                         Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
@@ -198,6 +230,54 @@ fun ImportSyncScreen(
                     importState.lastCommitSummary?.let { msg ->
                         Spacer(Modifier.height(10.dp))
                         Text(msg, style = MaterialTheme.typography.bodySmall, color = incomeColor())
+                    }
+                }
+            }
+
+            // AI Safeguard Prompt Card (shown when deterministic parse failed & no AI provider is configured)
+            if (importState.filesNeedingAiSetup.isNotEmpty()) {
+                item(key = "ai_safeguard_setup_card") {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.tertiaryContainer
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Filled.Warning,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "AI Needed for Custom Statement Format",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                )
+                            }
+                            Text(
+                                text = "Could not parse ${importState.filesNeedingAiSetup.joinToString(", ")} deterministically, and no AI provider is configured yet. Add ChatGPT, Gemini, Groq, a custom API, or an on-device model so LibreSave can parse any bank format automatically.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                            Button(
+                                onClick = onNavigateToSettings,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("safeguard_setup_ai_btn")
+                            ) {
+                                Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Add an AI Provider in Settings")
+                            }
+                        }
                     }
                 }
             }
@@ -214,7 +294,7 @@ fun ImportSyncScreen(
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "AI Clarification Questions (${importState.clarificationQueue.size} left)",
+                            text = "Clarify Transactions (${importState.clarificationQueue.size} left)",
                             style = MaterialTheme.typography.titleMedium
                         )
                     }
@@ -224,8 +304,8 @@ fun ImportSyncScreen(
                         group = group,
                         categories = categories,
                         currency = settings.currencySymbol,
-                        onConfirm = { cleanMerchant, catId, note ->
-                            viewModel.answerClarification(group, cleanMerchant, catId, note)
+                        onConfirm = { cleanMerchant, txType, catId, note ->
+                            viewModel.answerClarification(group, cleanMerchant, txType, catId, note)
                         },
                         onSkip = { viewModel.skipClarification(group.patternKey) }
                     )
@@ -256,7 +336,11 @@ fun ImportSyncScreen(
                         }
                         Spacer(Modifier.height(10.dp))
                         importState.stagedRows.take(6).forEach { row ->
-                            val sign = if (row.type == TxType.INCOME) "+" else "-"
+                            val sign = when (row.type) {
+                                TxType.INCOME -> "+"
+                                TxType.NON_EXPENSE -> "~"
+                                else -> "-"
+                            }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -304,6 +388,7 @@ fun ImportSyncScreen(
                         Text("Learned Classification Rules (${rules.size})", style = MaterialTheme.typography.titleMedium)
                         Spacer(Modifier.height(6.dp))
                         rules.take(12).forEach { rule ->
+                            val typeBadge = rule.targetTxType?.let { " · $it" }.orEmpty()
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -311,7 +396,7 @@ fun ImportSyncScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("${rule.displayMerchant} -> ${rule.categoryId}", style = MaterialTheme.typography.bodyMedium)
+                                    Text("${rule.displayMerchant} -> ${rule.categoryId}$typeBadge", style = MaterialTheme.typography.bodyMedium)
                                     Text(
                                         text = "matches \"${rule.normalizedPattern}\"",
                                         style = MaterialTheme.typography.labelSmall,
@@ -440,7 +525,7 @@ fun ImportSyncScreen(
                 SectionCard {
                     Text("Test Bank Alert Parser Live", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        text = "Paste any bank SMS or notification text to verify automatic parsing, rule matching, and deduplication.",
+                        text = "Test real bank alerts or telecom promo SMS (e.g. ZONG 5G) to verify anti-spam filtering and Expense vs Non-Expense classification.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -485,9 +570,10 @@ fun ImportSyncScreen(
                         }
                         OutlinedButton(
                             onClick = {
-                                testMessage = "Salary of $3,450.00 credited to your A/C ending 8821 via Direct Deposit."
+                                testSender = "ZONG"
+                                testMessage = "ZONG 5G Offer! Subscribe now and get Rs. 100 bonus balance + 20GB data. Dial *6464#"
                             }
-                        ) { Text("Credit Sample") }
+                        ) { Text("Promo Test") }
                     }
                 }
             }
@@ -550,19 +636,26 @@ fun ImportSyncScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ClarificationCard(
     group: ClarificationGroup,
     categories: List<CategoryEntity>,
     currency: String,
-    onConfirm: (String, String, String) -> Unit,
+    onConfirm: (String, String, String, String) -> Unit,
     onSkip: () -> Unit
 ) {
     var cleanName by remember(group.patternKey) { mutableStateOf(group.sampleMerchant) }
+    var txType by remember(group.patternKey) { mutableStateOf(group.txType) }
     var selectedCat by remember(group.patternKey) {
         mutableStateOf(group.suggestedCategories.firstOrNull() ?: "other")
     }
     var explanation by remember(group.patternKey) { mutableStateOf("") }
+
+    val orderedCats = remember(categories, txType, group.suggestedCategories) {
+        val matchingType = categories.filter { it.type == txType }.ifEmpty { categories }
+        matchingType.sortedByDescending { it.id in group.suggestedCategories }
+    }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -583,6 +676,32 @@ private fun ClarificationCard(
                 fontFamily = MonoFontFamily,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                SegmentedButton(
+                    selected = txType == TxType.EXPENSE,
+                    onClick = {
+                        txType = TxType.EXPENSE
+                        if (categories.none { it.id == selectedCat && it.type == TxType.EXPENSE }) selectedCat = "food"
+                    },
+                    shape = SegmentedButtonDefaults.itemShape(0, 3)
+                ) { Text("Expense", maxLines = 1) }
+                SegmentedButton(
+                    selected = txType == TxType.INCOME,
+                    onClick = {
+                        txType = TxType.INCOME
+                        if (categories.none { it.id == selectedCat && it.type == TxType.INCOME }) selectedCat = "salary"
+                    },
+                    shape = SegmentedButtonDefaults.itemShape(1, 3)
+                ) { Text("Income", maxLines = 1) }
+                SegmentedButton(
+                    selected = txType == TxType.NON_EXPENSE,
+                    onClick = {
+                        txType = TxType.NON_EXPENSE
+                        if (categories.none { it.id == selectedCat && it.type == TxType.NON_EXPENSE }) selectedCat = "transfer"
+                    },
+                    shape = SegmentedButtonDefaults.itemShape(2, 3)
+                ) { Text("Transfer", maxLines = 1) }
+            }
             OutlinedTextField(
                 value = cleanName,
                 onValueChange = { cleanName = it },
@@ -591,7 +710,6 @@ private fun ClarificationCard(
                 modifier = Modifier.fillMaxWidth()
             )
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                val orderedCats = categories.sortedByDescending { it.id in group.suggestedCategories }
                 items(orderedCats, key = { it.id }) { cat ->
                     FilterChip(
                         selected = selectedCat == cat.id,
@@ -609,9 +727,9 @@ private fun ClarificationCard(
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
-                    onClick = { onConfirm(cleanName, selectedCat, explanation) },
+                    onClick = { onConfirm(cleanName, txType, selectedCat, explanation) },
                     modifier = Modifier.weight(1f)
-                ) { Text("Save Rule & Group (${group.count})") }
+                ) { Text("Save Rule (${group.count})") }
                 TextButton(onClick = onSkip) { Text("Skip") }
             }
         }

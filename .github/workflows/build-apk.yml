@@ -1,4 +1,4 @@
-name: Build LibreSave APK & Sync Server
+name: Build, Release LibreSave APK & Sync Server
 
 on:
   push:
@@ -12,7 +12,7 @@ jobs:
       server_changed: ${{ steps.filter.outputs.server_changed }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 2
 
@@ -29,18 +29,31 @@ jobs:
 
   build-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Compute auto-release version
+        id: version
+        run: |
+          VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+          VERSION_NAME="0.2.${GITHUB_RUN_NUMBER}"
+          TAG_NAME="v${VERSION_NAME}"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Building LibreSave ${TAG_NAME} (versionCode=${VERSION_CODE})"
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
 
       - name: Set up Gradle 9.3.1
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: 9.3.1
 
@@ -68,7 +81,7 @@ jobs:
             echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
           else
-            echo "KEYSTORE_BASE64 secret not set — generating free self-signed release keystore."
+            echo "KEYSTORE_BASE64 secret not set — generating self-signed release keystore (note: set KEYSTORE_BASE64 for seamless in-place APK upgrades)."
             keytool -genkeypair -v \
               -keystore app/my-upload-key.jks \
               -storepass libresave-release \
@@ -83,15 +96,33 @@ jobs:
             echo "KEY_PASSWORD=libresave-release" >> "$GITHUB_ENV"
           fi
 
-      - name: Build R8-Optimized Release APK
-        run: gradle :app:assembleRelease --no-daemon
+      - name: Run Unit Tests
+        run: gradle :app:testDebugUnitTest --no-daemon
 
-      - name: Upload Optimized LibreSave APK
-        uses: actions/upload-artifact@v4
+      - name: Build R8-Optimized Release APK
+        run: |
+          gradle :app:assembleRelease \
+            -PappVersionCode="${{ steps.version.outputs.version_code }}" \
+            -PappVersionName="${{ steps.version.outputs.version_name }}" \
+            --no-daemon
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/LibreSave-${{ steps.version.outputs.tag_name }}.apk"
+
+      - name: Upload Release APK Artifact
+        uses: actions/upload-artifact@v7
         with:
-          name: LibreSave-v0.1.1-apk
-          path: app/build/outputs/apk/release/app-release.apk
+          name: LibreSave-${{ steps.version.outputs.tag_name }}-apk
+          path: dist/LibreSave-${{ steps.version.outputs.tag_name }}.apk
           if-no-files-found: error
+
+      - name: Publish Automatic GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.version.outputs.tag_name }}
+          name: LibreSave ${{ steps.version.outputs.tag_name }}
+          generate_release_notes: true
+          make_latest: true
+          files: dist/LibreSave-${{ steps.version.outputs.tag_name }}.apk
 
   deploy-server:
     needs: detect-changes
@@ -99,7 +130,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Sync server to a1 when SSH secret is configured
         env:

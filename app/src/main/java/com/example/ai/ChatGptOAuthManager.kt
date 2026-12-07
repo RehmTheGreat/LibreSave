@@ -112,7 +112,7 @@ class ChatGptOAuthManager(private val settingsRepo: AppSettingsRepository) {
                     chatGptRefreshToken = tokenResult.refreshToken,
                     chatGptAccountId = tokenResult.accountId,
                     chatGptAccountLabel = tokenResult.accountLabel,
-                    chatGptModelId = current.chatGptModelId.ifBlank { "gpt-6-luna" },
+                    chatGptModelId = com.example.data.prefs.AppSettings.cleanChatGptModelId(current.chatGptModelId),
                     activeProvider = AiProviderType.CHATGPT_OAUTH
                 )
             }

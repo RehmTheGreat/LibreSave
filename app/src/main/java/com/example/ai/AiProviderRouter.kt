@@ -1,6 +1,8 @@
 package com.example.ai
 
 import android.util.Base64
+import com.example.data.model.LocalModelEntity
+import com.example.data.model.ModelDownloadStatus
 import com.example.data.prefs.AiProviderType
 import com.example.data.prefs.AppSettings
 import com.example.data.repository.LedgerRepository
@@ -13,6 +15,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
@@ -28,17 +31,14 @@ data class AiResponseResult(
 )
 
 /**
- * 100% BYOK + Codex OAuth + Native On-Device Multi-Provider LLM Router:
- * - Gemini API (BYOK, default gemini-3.5-flash-lite, multimodal)
- * - Groq API (BYOK, default qwen3.8-27b)
- * - Login with ChatGPT (OpenAI Codex Responses SSE API, default gpt-6-luna + paid models)
- * - Custom OpenAI-Compatible Provider
- * - Native On-Device GGUF via embedded llamacpp-kotlin (auto-load / auto-unload for battery)
+ * 100% BYOK + Codex OAuth + Native On-Device Multi-Provider LLM Router.
+ * Dynamically resolves live model IDs via ModelCatalogFetcher with zero hardcoded stale model IDs.
  */
 class AiProviderRouter(
     private val repository: LedgerRepository,
     private val localModelManager: LocalModelManager,
-    private val chatGptOAuthManager: ChatGptOAuthManager
+    private val chatGptOAuthManager: ChatGptOAuthManager,
+    private val modelCatalogFetcher: ModelCatalogFetcher
 ) {
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -49,12 +49,52 @@ class AiProviderRouter(
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     fun activeModelBadge(settings: AppSettings, localModelName: String? = null): String = when (settings.activeProvider) {
-        AiProviderType.GEMINI_BYOK -> "Gemini · ${settings.geminiModelId}"
-        AiProviderType.GROQ_BYOK -> "Groq · ${settings.groqModelId}"
-        AiProviderType.CHATGPT_OAUTH -> "ChatGPT · ${settings.chatGptModelId.ifBlank { "gpt-6-luna" }}"
-        AiProviderType.CUSTOM_OPENAI -> "${settings.customProviderName} · ${settings.customModelId}"
+        AiProviderType.GEMINI_BYOK -> "Gemini · ${settings.geminiModelId.ifBlank { "Fetch model" }}"
+        AiProviderType.GROQ_BYOK -> "Groq · ${settings.groqModelId.ifBlank { "Fetch model" }}"
+        AiProviderType.CHATGPT_OAUTH -> "ChatGPT · ${settings.chatGptModelId.ifBlank { "Fetch model" }}"
+        AiProviderType.CUSTOM_OPENAI -> "${settings.customProviderName} · ${settings.customModelId.ifBlank { "Select model" }}"
         AiProviderType.LOCAL_GGUF -> "Local · ${localModelName ?: "On-Device"}"
     }
+
+    /**
+     * Checks whether the user has at least one usable AI provider configured (cloud key, ChatGPT OAuth,
+     * or a downloaded on-device GGUF model), returning an effective AppSettings pointing to a ready provider.
+     */
+    suspend fun resolveUsableSettings(settings: AppSettings): AppSettings? {
+        val localModels = repository.getAllLocalModelsOnce()
+        if (isProviderReady(settings.activeProvider, settings, localModels)) return settings
+        // Fall back to any other configured provider
+        val readyLocal = localModels.firstOrNull { isLocalModelReady(it) }
+        return when {
+            settings.chatGptAccessToken.isNotBlank() -> settings.copy(activeProvider = AiProviderType.CHATGPT_OAUTH)
+            settings.geminiApiKey.isNotBlank() -> settings.copy(activeProvider = AiProviderType.GEMINI_BYOK)
+            settings.groqApiKey.isNotBlank() -> settings.copy(activeProvider = AiProviderType.GROQ_BYOK)
+            settings.customBaseUrl.isNotBlank() && settings.customModelId.isNotBlank() ->
+                settings.copy(activeProvider = AiProviderType.CUSTOM_OPENAI)
+            readyLocal != null -> settings.copy(
+                activeProvider = AiProviderType.LOCAL_GGUF,
+                activeLocalModelId = readyLocal.id
+            )
+            else -> null
+        }
+    }
+
+    fun isProviderReady(
+        provider: AiProviderType,
+        settings: AppSettings,
+        localModels: List<LocalModelEntity>
+    ): Boolean = when (provider) {
+        AiProviderType.CHATGPT_OAUTH -> settings.chatGptAccessToken.isNotBlank()
+        AiProviderType.GEMINI_BYOK -> settings.geminiApiKey.isNotBlank()
+        AiProviderType.GROQ_BYOK -> settings.groqApiKey.isNotBlank()
+        AiProviderType.CUSTOM_OPENAI -> settings.customBaseUrl.isNotBlank() && settings.customModelId.isNotBlank()
+        AiProviderType.LOCAL_GGUF -> localModels.any { it.id == settings.activeLocalModelId && isLocalModelReady(it) }
+    }
+
+    private fun isLocalModelReady(model: LocalModelEntity): Boolean =
+        model.status == ModelDownloadStatus.READY &&
+            model.localFilePath.isNotBlank() &&
+            File(model.localFilePath).exists()
 
     suspend fun streamChat(
         settings: AppSettings,
@@ -65,24 +105,36 @@ class AiProviderRouter(
         onToken: (String) -> Unit
     ): AiResponseResult = withContext(Dispatchers.IO) {
         when (settings.activeProvider) {
-            AiProviderType.GEMINI_BYOK -> streamGeminiByok(
-                apiKey = settings.geminiApiKey,
-                modelId = settings.geminiModelId,
-                systemPrompt = systemPrompt,
-                history = history,
-                userPrompt = userPrompt,
-                imageJpegs = imageJpegs,
-                onToken = onToken
-            )
+            AiProviderType.GEMINI_BYOK -> {
+                val resolvedModel = settings.geminiModelId.trim().ifBlank {
+                    modelCatalogFetcher.fetchGeminiModels(settings.geminiApiKey)
+                        .getOrNull()?.firstOrNull()?.id
+                        ?: error("Fetch or enter a Gemini model ID in Settings -> Cloud AI & ChatGPT.")
+                }
+                streamGeminiByok(
+                    apiKey = settings.geminiApiKey,
+                    modelId = resolvedModel,
+                    systemPrompt = systemPrompt,
+                    history = history,
+                    userPrompt = userPrompt,
+                    imageJpegs = imageJpegs,
+                    onToken = onToken
+                )
+            }
             AiProviderType.GROQ_BYOK -> {
                 require(settings.groqApiKey.isNotBlank()) {
                     "Add your Groq API key in Settings -> Cloud AI & ChatGPT."
                 }
+                val resolvedModel = settings.groqModelId.trim().ifBlank {
+                    modelCatalogFetcher.fetchGroqModels(settings.groqApiKey)
+                        .getOrNull()?.firstOrNull()?.id
+                        ?: error("Fetch or enter a Groq model ID in Settings -> Cloud AI & ChatGPT.")
+                }
                 streamOpenAiCompatible(
                     baseUrl = "https://api.groq.com/openai/v1",
                     apiKey = settings.groqApiKey,
-                    modelId = settings.groqModelId,
-                    providerLabel = "Groq · ${settings.groqModelId}",
+                    modelId = resolvedModel,
+                    providerLabel = "Groq · $resolvedModel",
                     systemPrompt = systemPrompt,
                     history = history,
                     userPrompt = userPrompt,
@@ -99,14 +151,19 @@ class AiProviderRouter(
                 onToken = onToken
             )
             AiProviderType.CUSTOM_OPENAI -> {
-                require(settings.customBaseUrl.isNotBlank() && settings.customModelId.isNotBlank()) {
+                require(settings.customBaseUrl.isNotBlank()) {
                     "Configure your Custom Provider in Settings -> Cloud AI & ChatGPT."
+                }
+                val resolvedModel = settings.customModelId.trim().ifBlank {
+                    modelCatalogFetcher.fetchCustomModels(settings.customBaseUrl, settings.customApiKey)
+                        .getOrNull()?.firstOrNull()?.id
+                        ?: error("Fetch or enter a Custom Provider model ID in Settings -> Cloud AI & ChatGPT.")
                 }
                 streamOpenAiCompatible(
                     baseUrl = settings.customBaseUrl,
                     apiKey = settings.customApiKey,
-                    modelId = settings.customModelId,
-                    providerLabel = "${settings.customProviderName} · ${settings.customModelId}",
+                    modelId = resolvedModel,
+                    providerLabel = "${settings.customProviderName} · $resolvedModel",
                     systemPrompt = systemPrompt,
                     history = history,
                     userPrompt = userPrompt,
@@ -150,7 +207,13 @@ class AiProviderRouter(
         require(token.isNotBlank()) {
             "Sign in with ChatGPT in Settings -> Cloud AI & ChatGPT."
         }
-        val modelId = settings.chatGptModelId.ifBlank { "gpt-6-luna" }
+        var modelId = settings.chatGptModelId.trim()
+        if (modelId.isBlank()) {
+            val fetched = modelCatalogFetcher.fetchChatGptModels().getOrElse { err ->
+                error("Could not fetch live ChatGPT models (${err.localizedMessage}). Tap Refresh Models in Settings -> Cloud AI & ChatGPT.")
+            }
+            modelId = fetched.firstOrNull { it.isDefault }?.id ?: fetched.first().id
+        }
 
         return try {
             executeCodexResponsesStream(
@@ -326,7 +389,7 @@ class AiProviderRouter(
         require(cleanKey.isNotBlank()) {
             "Add your Gemini API key in Settings -> Cloud AI & ChatGPT."
         }
-        val cleanModel = modelId.trim().ifBlank { "gemini-3.5-flash-lite" }
+        val cleanModel = modelId.trim()
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:streamGenerateContent?alt=sse"
 
         val contents = JSONArray()
@@ -357,7 +420,7 @@ class AiProviderRouter(
             put("contents", contents)
             put("generationConfig", JSONObject().apply {
                 put("temperature", 0.3)
-                put("maxOutputTokens", 2048)
+                put("maxOutputTokens", 4096)
             })
         }
 

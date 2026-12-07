@@ -76,6 +76,7 @@ fun AgentScreen(
     val agentState by viewModel.agentState.collectAsStateWithLifecycle()
     val localModels by viewModel.localModels.collectAsStateWithLifecycle()
     val engineState by viewModel.localEngineState.collectAsStateWithLifecycle()
+    val fetchingModelsFor by viewModel.fetchingModelsFor.collectAsStateWithLifecycle()
 
     var inputText by remember { mutableStateOf("") }
     var showModelPicker by remember { mutableStateOf(false) }
@@ -83,11 +84,11 @@ fun AgentScreen(
 
     val quickPrompts = remember {
         listOf(
+            "Help me classify my uncategorized transactions",
             "Am I on track for my monthly cap?",
-            "Where can I cut 15% this month?",
-            "Log $12.50 expense at Coffee Shop",
-            "Review my uncategorized transactions",
-            "Raise my monthly cap to 2500"
+            "Move my wallet transfers to Non-Expenses",
+            "Block ZONG promo SMS and remove false entries",
+            "Where can I cut 15% this month?"
         )
     }
 
@@ -192,7 +193,7 @@ fun AgentScreen(
                         ) {
                             Text("Finance Agent", style = MaterialTheme.typography.titleLarge)
                             Text(
-                                text = "Ask about your spending cap, log entries, or recategorize merchants.",
+                                text = "Ask about your spending cap, clarify ambiguous transactions, teach personal classification rules, or block promo SMS.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -290,7 +291,7 @@ fun AgentScreen(
                 OutlinedTextField(
                     value = inputText,
                     onValueChange = { inputText = it },
-                    placeholder = { Text("Ask or log an expense...") },
+                    placeholder = { Text("Clarify a transfer, log, or ask...") },
                     maxLines = 4,
                     shape = RoundedCornerShape(22.dp),
                     modifier = Modifier
@@ -322,6 +323,8 @@ fun AgentScreen(
             settings = settings,
             localModels = localModels,
             engineState = engineState,
+            fetchingModelsFor = fetchingModelsFor,
+            onRefreshChatGptModels = { viewModel.refreshChatGptModels() },
             onSelectModel = { provider, localId, chatGptModel ->
                 viewModel.selectModelFromPicker(provider, localId, chatGptModel)
             },

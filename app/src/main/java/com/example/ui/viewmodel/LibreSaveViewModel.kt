@@ -9,10 +9,13 @@ import com.example.LibreSaveApplication
 import com.example.ai.AiChatTurn
 import com.example.ai.ClarificationGroup
 import com.example.ai.LocalEngineState
+import com.example.ai.ModelDownloadLiveState
 import com.example.ai.ProposedAgentAction
 import com.example.capture.HistoricalSmsScanner
 import com.example.data.model.CategoryEntity
 import com.example.data.model.ChatMessageEntity
+import com.example.data.model.ClassificationMemoryEntity
+import com.example.data.model.IgnoredAlertRuleEntity
 import com.example.data.model.LocalModelEntity
 import com.example.data.model.MerchantRuleEntity
 import com.example.data.model.RawAlertEntity
@@ -25,6 +28,7 @@ import com.example.data.prefs.AppSettings
 import com.example.data.prefs.ThemeMode
 import com.example.parser.StagedTransaction
 import com.example.parser.StatementParser
+import com.example.updater.AppUpdateState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -54,9 +58,13 @@ data class LedgerDayGroup(
 data class LedgerDerivedState(
     val monthLabel: String = "",
     val monthCount: Int = 0,
+    val spendingCount: Int = 0,
+    val nonExpenseCount: Int = 0,
     val dayGroups: List<LedgerDayGroup> = emptyList(),
+    val nonExpenseDayGroups: List<LedgerDayGroup> = emptyList(),
     val totalSpentMinor: Long = 0L,
     val totalIncomeMinor: Long = 0L,
+    val totalNonExpenseMinor: Long = 0L,
     val netMinor: Long = 0L,
     val capMinor: Long = 200_000L,
     val capRatio: Float = 0f,
@@ -64,14 +72,23 @@ data class LedgerDerivedState(
     val daysLeftInMonth: Int = 30,
     val dailySafeMinor: Long = 0L,
     val reviewCount: Int = 0,
+    val nonExpenseReviewCount: Int = 0,
     val topCategories: List<Pair<String, Long>> = emptyList(),
     val categoryMap: Map<String, CategoryEntity> = emptyMap()
+)
+
+data class ImportFileReport(
+    val fileName: String,
+    val parsedRows: Int,
+    val method: String // "Deterministic", "AI Safeguard", "Needs AI Setup", "Failed"
 )
 
 data class ImportWizardState(
     val isProcessing: Boolean = false,
     val statusText: String = "",
     val errorText: String? = null,
+    val fileReports: List<ImportFileReport> = emptyList(),
+    val filesNeedingAiSetup: List<String> = emptyList(),
     val stagedRows: List<StagedTransaction> = emptyList(),
     val clarificationQueue: List<ClarificationGroup> = emptyList(),
     val lastCommitSummary: String? = null
@@ -99,7 +116,9 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     private val aiRouter = app.aiProviderRouter
     private val localModelManager = app.localModelManager
     private val chatGptOAuth = app.chatGptOAuthManager
+    private val modelCatalogFetcher = app.modelCatalogFetcher
     private val alertIngestion = app.alertIngestionManager
+    private val appUpdateManager = app.appUpdateManager
 
     val settings: StateFlow<AppSettings> = settingsRepo.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
@@ -113,6 +132,12 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     val rules: StateFlow<List<MerchantRuleEntity>> = repository.rulesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val memories: StateFlow<List<ClassificationMemoryEntity>> = repository.memoriesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val ignoredAlertRules: StateFlow<List<IgnoredAlertRuleEntity>> = repository.ignoredAlertRulesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val recentAlerts: StateFlow<List<RawAlertEntity>> = repository.alertsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -123,9 +148,14 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val localEngineState: StateFlow<LocalEngineState> = localModelManager.engineState
+    val activeDownloads: StateFlow<Map<String, ModelDownloadLiveState>> = localModelManager.activeDownloads
+    val updateState: StateFlow<AppUpdateState> = appUpdateManager.state
 
     private val nowCal = Calendar.getInstance()
     private val _selectedYearMonth = MutableStateFlow(nowCal.get(Calendar.YEAR) to nowCal.get(Calendar.MONTH))
+
+    private val _ledgerTab = MutableStateFlow(0) // 0 = Spending & Income, 1 = Non-Expenses & Transfers
+    val ledgerTab: StateFlow<Int> = _ledgerTab.asStateFlow()
 
     private val _selectedCategoryFilter = MutableStateFlow<String?>(null)
     val selectedCategoryFilter: StateFlow<String?> = _selectedCategoryFilter.asStateFlow()
@@ -145,10 +175,18 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     private val _codexLoginPending = MutableStateFlow(false)
     val codexLoginPending: StateFlow<Boolean> = _codexLoginPending.asStateFlow()
 
+    private val _fetchingModelsFor = MutableStateFlow<AiProviderType?>(null)
+    val fetchingModelsFor: StateFlow<AiProviderType?> = _fetchingModelsFor.asStateFlow()
+
     private var codexLoginJob: Job? = null
+    private var updateDownloadJob: Job? = null
+
+    val currentVersionName: String
+        get() = appUpdateManager.currentVersionName()
 
     /**
-     * Off-main-thread precomputed ledger state so scrolling stays locked at 60/120fps.
+     * Off-main-thread precomputed ledger state separating Spending/Income from Non-Expenses/Transfers
+     * so scrolling stays locked at 60/120fps and transfers never distort the Monthly Spending Cap.
      */
     val ledgerState: StateFlow<LedgerDerivedState> = combine(
         transactions,
@@ -166,30 +204,38 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         val nowMonth = cal.get(Calendar.MONTH)
         val nowDay = cal.get(Calendar.DAY_OF_MONTH)
 
-        val monthTxs = ArrayList<TransactionEntity>(allTxs.size.coerceAtMost(64))
+        val spendingTxs = ArrayList<TransactionEntity>(allTxs.size.coerceAtMost(64))
+        val nonExpenseTxs = ArrayList<TransactionEntity>(allTxs.size.coerceAtMost(32))
         var totalSpent = 0L
         var totalIncome = 0L
+        var totalNonExpense = 0L
         var reviewCount = 0
+        var nonExpenseReviewCount = 0
         val catSpend = HashMap<String, Long>()
 
         for (tx in allTxs) {
             cal.timeInMillis = tx.timestampMillis
             if (cal.get(Calendar.YEAR) == year && cal.get(Calendar.MONTH) == month) {
-                monthTxs.add(tx)
-                if (tx.type == TxType.EXPENSE) {
-                    totalSpent += tx.amountMinor
-                    catSpend[tx.categoryId] = (catSpend[tx.categoryId] ?: 0L) + tx.amountMinor
+                if (tx.type == TxType.NON_EXPENSE) {
+                    nonExpenseTxs.add(tx)
+                    totalNonExpense += tx.amountMinor
+                    if (tx.needsReview) nonExpenseReviewCount++
                 } else {
-                    totalIncome += tx.amountMinor
+                    spendingTxs.add(tx)
+                    if (tx.type == TxType.EXPENSE) {
+                        totalSpent += tx.amountMinor
+                        catSpend[tx.categoryId] = (catSpend[tx.categoryId] ?: 0L) + tx.amountMinor
+                    } else {
+                        totalIncome += tx.amountMinor
+                    }
+                    if (tx.needsReview) reviewCount++
                 }
-                if (tx.needsReview) reviewCount++
             }
         }
 
-        val filtered = if (catFilter == null && query.isBlank()) {
-            monthTxs
-        } else {
-            monthTxs.filter { tx ->
+        fun applyFilters(list: List<TransactionEntity>): List<TransactionEntity> {
+            if (catFilter == null && query.isBlank()) return list
+            return list.filter { tx ->
                 val matchesCat = when (catFilter) {
                     null -> true
                     "__REVIEW__" -> tx.needsReview
@@ -203,19 +249,28 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
-        val dayFmt = SimpleDateFormat("EEE, MMM dd", Locale.US)
-        val groupedMap = LinkedHashMap<String, MutableList<TransactionEntity>>()
-        for (tx in filtered) {
-            val key = dayFmt.format(Date(tx.timestampMillis))
-            groupedMap.getOrPut(key) { ArrayList() }.add(tx)
-        }
-        val dayGroups = groupedMap.map { (header, items) ->
-            var dayNet = 0L
-            for (item in items) {
-                dayNet += if (item.type == TxType.INCOME) item.amountMinor else -item.amountMinor
+        fun groupByDay(list: List<TransactionEntity>, isNonExpenseList: Boolean): List<LedgerDayGroup> {
+            val dayFmt = SimpleDateFormat("EEE, MMM dd", Locale.US)
+            val groupedMap = LinkedHashMap<String, MutableList<TransactionEntity>>()
+            for (tx in list) {
+                val key = dayFmt.format(Date(tx.timestampMillis))
+                groupedMap.getOrPut(key) { ArrayList() }.add(tx)
             }
-            LedgerDayGroup(header = header, dayNetMinor = dayNet, items = items)
+            return groupedMap.map { (header, items) ->
+                var dayNet = 0L
+                for (item in items) {
+                    dayNet += when {
+                        isNonExpenseList -> item.amountMinor
+                        item.type == TxType.INCOME -> item.amountMinor
+                        else -> -item.amountMinor
+                    }
+                }
+                LedgerDayGroup(header = header, dayNetMinor = dayNet, items = items)
+            }
         }
+
+        val spendingGroups = groupByDay(applyFilters(spendingTxs), isNonExpenseList = false)
+        val nonExpenseGroups = groupByDay(applyFilters(nonExpenseTxs), isNonExpenseList = true)
 
         cal.set(Calendar.YEAR, year)
         cal.set(Calendar.MONTH, month)
@@ -238,10 +293,14 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
 
         LedgerDerivedState(
             monthLabel = monthLabel,
-            monthCount = monthTxs.size,
-            dayGroups = dayGroups,
+            monthCount = spendingTxs.size + nonExpenseTxs.size,
+            spendingCount = spendingTxs.size,
+            nonExpenseCount = nonExpenseTxs.size,
+            dayGroups = spendingGroups,
+            nonExpenseDayGroups = nonExpenseGroups,
             totalSpentMinor = totalSpent,
             totalIncomeMinor = totalIncome,
+            totalNonExpenseMinor = totalNonExpense,
             netMinor = totalIncome - totalSpent,
             capMinor = capMinor,
             capRatio = totalSpent.toFloat() / capMinor.toFloat(),
@@ -249,6 +308,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
             daysLeftInMonth = daysLeft,
             dailySafeMinor = dailySafe,
             reviewCount = reviewCount,
+            nonExpenseReviewCount = nonExpenseReviewCount,
             topCategories = topCats,
             categoryMap = catMap
         )
@@ -259,6 +319,13 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     fun activeModelBadge(s: AppSettings, models: List<LocalModelEntity> = localModels.value): String {
         val localName = models.firstOrNull { it.id == s.activeLocalModelId }?.displayName
         return aiRouter.activeModelBadge(s, localName)
+    }
+
+    fun setLedgerTab(tab: Int) {
+        if (_ledgerTab.value != tab) {
+            _ledgerTab.value = tab
+            _selectedCategoryFilter.value = null
+        }
     }
 
     fun shiftMonth(delta: Int) {
@@ -299,7 +366,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    // --- Manual Transaction CRUD ---
+    // --- Manual Transaction CRUD & Rule Learning ---
 
     fun saveTransaction(
         existingId: Long?,
@@ -308,11 +375,13 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         merchant: String,
         categoryId: String,
         note: String,
-        timestampMillis: Long
+        timestampMillis: Long,
+        saveAsRule: Boolean = false
     ) {
         if (amountMajor <= 0.0) return
         viewModelScope.launch {
             val minor = (amountMajor * 100.0).roundToLong()
+            val cleanMerchant = merchant.trim().ifBlank { "Entry" }
             if (existingId != null && existingId > 0L) {
                 val existing = transactions.value.firstOrNull { it.id == existingId }
                 if (existing != null) {
@@ -320,19 +389,30 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                         existing.copy(
                             amountMinor = minor,
                             type = type,
-                            merchant = merchant.trim().ifBlank { "Entry" },
+                            merchant = cleanMerchant,
                             categoryId = categoryId,
                             note = note.trim(),
                             timestampMillis = timestampMillis,
                             needsReview = false
                         )
                     )
+                    if (saveAsRule) {
+                        val pattern = existing.rawDescription.ifBlank { cleanMerchant }
+                        repository.saveMerchantRuleAndApply(
+                            rawPattern = pattern,
+                            displayMerchant = cleanMerchant,
+                            categoryId = categoryId,
+                            targetTxType = type,
+                            explanation = "Learned from manual edit",
+                            createdFrom = "MANUAL_EDIT"
+                        )
+                    }
                 }
             } else {
                 repository.addTransaction(
                     amountMinor = minor,
                     type = type,
-                    merchant = merchant.trim().ifBlank { "Entry" },
+                    merchant = cleanMerchant,
                     categoryId = categoryId,
                     note = note.trim(),
                     timestampMillis = timestampMillis,
@@ -361,70 +441,234 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch { repository.deleteRule(id) }
     }
 
-    // --- Statement Import (CSV / PDF) + Interactive AI Clarification ---
-
-    fun importCsvStatement(uri: Uri) {
+    fun addClassificationMemory(text: String) {
+        if (text.isBlank()) return
         viewModelScope.launch {
-            _importState.value = ImportWizardState(isProcessing = true, statusText = "Parsing CSV statement...")
-            val parsed = StatementParser.parseCsvUri(app, uri)
-            parsed.onFailure { err ->
-                _importState.value = ImportWizardState(errorText = err.localizedMessage ?: "Failed to parse CSV")
-            }.onSuccess { rows ->
-                if (rows.isEmpty()) {
-                    _importState.value = ImportWizardState(errorText = "No valid transaction rows found in CSV.")
-                    return@onSuccess
-                }
-                runAiClassificationOnStaged(rows)
-            }
+            repository.addClassificationMemory(text, createdFrom = "MANUAL")
+            _syncState.value = SyncBannerState(message = "Saved classification memory.")
         }
     }
 
-    fun importPdfStatement(uri: Uri) {
+    fun deleteClassificationMemory(id: Long) {
+        viewModelScope.launch { repository.deleteClassificationMemory(id) }
+    }
+
+    fun addIgnoredAlertRule(pattern: String, matchType: String, deleteExisting: Boolean = false) {
+        if (pattern.trim().length < 2) return
         viewModelScope.launch {
-            _importState.value = ImportWizardState(isProcessing = true, statusText = "Extracting PDF statement...")
-            val extracted = StatementParser.extractPdfUri(app, uri)
-            extracted.onFailure { err ->
-                _importState.value = ImportWizardState(errorText = err.localizedMessage ?: "Failed to read PDF")
-            }.onSuccess { pdf ->
-                val rows = if (pdf.heuristicRows.isNotEmpty()) {
-                    pdf.heuristicRows
+            repository.addIgnoredAlertRule(pattern = pattern, matchType = matchType)
+            val removed = if (deleteExisting) repository.deleteTransactionsMatchingPattern(pattern) else 0
+            _syncState.value = SyncBannerState(
+                message = if (removed > 0) {
+                    "Blocked \"$pattern\" & removed $removed transaction(s)."
                 } else {
-                    _importState.value = ImportWizardState(
-                        isProcessing = true,
-                        statusText = "Using active AI model to extract transactions from PDF..."
-                    )
-                    val s = settingsRepo.getSettingsOnce()
-                    val aiExtracted = agentEngine.extractTransactionsFromPdfWithAi(
-                        extractedText = pdf.extractedText,
-                        pageJpegs = pdf.renderedPageJpegs,
-                        settings = s
-                    )
-                    aiExtracted.getOrElse { err ->
-                        _importState.value = ImportWizardState(
-                            errorText = "PDF extraction failed: ${err.localizedMessage}"
+                    "Blocked alerts matching \"$pattern\"."
+                }
+            )
+        }
+    }
+
+    fun deleteIgnoredAlertRule(id: Long) {
+        viewModelScope.launch { repository.deleteIgnoredAlertRule(id) }
+    }
+
+    fun reclassifyUncategorized() {
+        viewModelScope.launch {
+            _syncState.value = SyncBannerState(isBusy = true, message = "Reclassifying uncategorized entries...")
+            val count = runCatching { agentEngine.reclassifyExistingUncategorized() }.getOrElse { 0 }
+            _syncState.value = SyncBannerState(
+                message = if (count > 0) "Reclassified $count transaction(s)." else "All transactions are already up to date."
+            )
+            maybeAutoBackup()
+        }
+    }
+
+    // --- Multi-File Statement Import (CSV / PDF) + AI Safeguard + Clarification ---
+
+    fun importCsvStatements(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _importState.value = ImportWizardState(
+                isProcessing = true,
+                statusText = "Parsing ${uris.size} CSV file${if (uris.size == 1) "" else "s"}..."
+            )
+            val currentSettings = settingsRepo.getSettingsOnce()
+            val usableAi = aiRouter.resolveUsableSettings(currentSettings)
+
+            val allRows = mutableListOf<StagedTransaction>()
+            val reports = mutableListOf<ImportFileReport>()
+            val needingAiSetup = mutableListOf<String>()
+            val errors = mutableListOf<String>()
+
+            uris.forEachIndexed { idx, uri ->
+                _importState.update {
+                    it.copy(statusText = "Reading CSV ${idx + 1} of ${uris.size}...")
+                }
+                val parsed = StatementParser.parseCsvUriDetailed(app, uri)
+                parsed.onFailure { err ->
+                    val msg = err.localizedMessage ?: "Failed to read file #${idx + 1}"
+                    errors.add(msg)
+                    reports.add(ImportFileReport("CSV #${idx + 1}", 0, "Failed"))
+                }.onSuccess { outcome ->
+                    if (outcome.rows.isNotEmpty()) {
+                        allRows.addAll(outcome.rows)
+                        reports.add(ImportFileReport(outcome.fileName, outcome.rows.size, "Deterministic"))
+                    } else if (usableAi != null) {
+                        // AI Safeguard fallback for unconventional CSV formats
+                        _importState.update {
+                            it.copy(statusText = "Deterministic parse missed ${outcome.fileName} — running AI safeguard...")
+                        }
+                        val aiRes = agentEngine.extractTransactionsFromCsvWithAi(
+                            fileName = outcome.fileName,
+                            rawCsvText = outcome.rawText,
+                            settings = usableAi
                         )
-                        return@onSuccess
+                        aiRes.onSuccess { aiRows ->
+                            if (aiRows.isNotEmpty()) {
+                                allRows.addAll(aiRows)
+                                reports.add(ImportFileReport(outcome.fileName, aiRows.size, "AI Safeguard"))
+                            } else {
+                                errors.add("${outcome.fileName}: AI safeguard found 0 transactions.")
+                                reports.add(ImportFileReport(outcome.fileName, 0, "Failed"))
+                            }
+                        }.onFailure { err ->
+                            errors.add("${outcome.fileName}: AI safeguard failed (${err.localizedMessage}).")
+                            reports.add(ImportFileReport(outcome.fileName, 0, "Failed"))
+                        }
+                    } else {
+                        // No AI configured: explicitly ask the user to add an AI provider
+                        needingAiSetup.add(outcome.fileName)
+                        reports.add(ImportFileReport(outcome.fileName, 0, "Needs AI Setup"))
                     }
                 }
-                if (rows.isEmpty()) {
-                    _importState.value = ImportWizardState(errorText = "No transactions could be extracted from this PDF.")
-                    return@onSuccess
-                }
-                runAiClassificationOnStaged(rows)
             }
+
+            if (allRows.isEmpty()) {
+                val errText = when {
+                    needingAiSetup.isNotEmpty() -> null // Handled by dedicated AI Safeguard prompt card
+                    errors.isNotEmpty() -> errors.joinToString("\n")
+                    else -> "No valid transaction rows found in the selected CSV file(s)."
+                }
+                _importState.value = ImportWizardState(
+                    isProcessing = false,
+                    statusText = if (needingAiSetup.isNotEmpty()) {
+                        "${needingAiSetup.size} statement(s) need AI parsing"
+                    } else "",
+                    errorText = errText,
+                    fileReports = reports,
+                    filesNeedingAiSetup = needingAiSetup
+                )
+                return@launch
+            }
+
+            runAiClassificationOnStaged(
+                rows = allRows,
+                reports = reports,
+                filesNeedingAiSetup = needingAiSetup,
+                warningText = errors.takeIf { it.isNotEmpty() }?.joinToString("\n")
+            )
         }
     }
 
-    private suspend fun runAiClassificationOnStaged(rows: List<StagedTransaction>) {
+    fun importPdfStatements(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _importState.value = ImportWizardState(
+                isProcessing = true,
+                statusText = "Extracting ${uris.size} PDF file${if (uris.size == 1) "" else "s"}..."
+            )
+            val currentSettings = settingsRepo.getSettingsOnce()
+            val usableAi = aiRouter.resolveUsableSettings(currentSettings)
+
+            val allRows = mutableListOf<StagedTransaction>()
+            val reports = mutableListOf<ImportFileReport>()
+            val needingAiSetup = mutableListOf<String>()
+            val errors = mutableListOf<String>()
+
+            uris.forEachIndexed { idx, uri ->
+                _importState.update {
+                    it.copy(statusText = "Reading PDF ${idx + 1} of ${uris.size}...")
+                }
+                val extracted = StatementParser.extractPdfUri(app, uri)
+                extracted.onFailure { err ->
+                    errors.add(err.localizedMessage ?: "Failed to read PDF #${idx + 1}")
+                    reports.add(ImportFileReport("PDF #${idx + 1}", 0, "Failed"))
+                }.onSuccess { pdf ->
+                    if (pdf.heuristicRows.isNotEmpty()) {
+                        allRows.addAll(pdf.heuristicRows)
+                        reports.add(ImportFileReport(pdf.fileName, pdf.heuristicRows.size, "Deterministic"))
+                    } else if (usableAi != null) {
+                        _importState.update {
+                            it.copy(statusText = "Using AI to extract ${pdf.fileName}...")
+                        }
+                        val aiRes = agentEngine.extractTransactionsFromPdfWithAi(
+                            extractedText = pdf.extractedText,
+                            pageJpegs = pdf.renderedPageJpegs,
+                            settings = usableAi
+                        )
+                        aiRes.onSuccess { rows ->
+                            if (rows.isNotEmpty()) {
+                                allRows.addAll(rows)
+                                reports.add(ImportFileReport(pdf.fileName, rows.size, "AI Safeguard"))
+                            } else {
+                                errors.add("${pdf.fileName}: No transactions extracted.")
+                                reports.add(ImportFileReport(pdf.fileName, 0, "Failed"))
+                            }
+                        }.onFailure { err ->
+                            errors.add("${pdf.fileName}: ${err.localizedMessage}")
+                            reports.add(ImportFileReport(pdf.fileName, 0, "Failed"))
+                        }
+                    } else {
+                        needingAiSetup.add(pdf.fileName)
+                        reports.add(ImportFileReport(pdf.fileName, 0, "Needs AI Setup"))
+                    }
+                }
+            }
+
+            if (allRows.isEmpty()) {
+                _importState.value = ImportWizardState(
+                    isProcessing = false,
+                    statusText = if (needingAiSetup.isNotEmpty()) {
+                        "${needingAiSetup.size} PDF statement(s) need AI extraction"
+                    } else "",
+                    errorText = if (needingAiSetup.isEmpty()) {
+                        errors.ifEmpty { listOf("No transactions found in selected PDF(s).") }.joinToString("\n")
+                    } else null,
+                    fileReports = reports,
+                    filesNeedingAiSetup = needingAiSetup
+                )
+                return@launch
+            }
+
+            runAiClassificationOnStaged(
+                rows = allRows,
+                reports = reports,
+                filesNeedingAiSetup = needingAiSetup,
+                warningText = errors.takeIf { it.isNotEmpty() }?.joinToString("\n")
+            )
+        }
+    }
+
+    private suspend fun runAiClassificationOnStaged(
+        rows: List<StagedTransaction>,
+        reports: List<ImportFileReport> = emptyList(),
+        filesNeedingAiSetup: List<String> = emptyList(),
+        warningText: String? = null
+    ) {
         _importState.value = ImportWizardState(
             isProcessing = true,
-            statusText = "Classifying ${rows.size} rows..."
+            statusText = "Classifying ${rows.size} rows (Expense / Income / Non-Expense)...",
+            fileReports = reports,
+            filesNeedingAiSetup = filesNeedingAiSetup
         )
         val s = settingsRepo.getSettingsOnce()
         val (classified, questions) = agentEngine.classifyStatementRowsWithAi(rows, s)
         _importState.value = ImportWizardState(
             isProcessing = false,
             statusText = "${classified.size} rows ready (${questions.size} group${if (questions.size == 1) "" else "s"} to clarify)",
+            errorText = warningText,
+            fileReports = reports,
+            filesNeedingAiSetup = filesNeedingAiSetup,
             stagedRows = classified,
             clarificationQueue = questions
         )
@@ -433,6 +677,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     fun answerClarification(
         group: ClarificationGroup,
         displayMerchant: String,
+        txType: String,
         categoryId: String,
         userExplanation: String
     ) {
@@ -442,14 +687,22 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                 rawPattern = group.patternKey,
                 displayMerchant = cleanMerchant,
                 categoryId = categoryId,
+                targetTxType = txType,
                 explanation = userExplanation,
                 createdFrom = "AI_CLARIFY"
             )
+            if (userExplanation.isNotBlank()) {
+                repository.addClassificationMemory(
+                    text = "$cleanMerchant -> $txType ($categoryId): ${userExplanation.trim()}",
+                    createdFrom = "AI_CLARIFY"
+                )
+            }
             _importState.update { state ->
                 val updatedRows = state.stagedRows.map { row ->
                     if (row.patternKey == group.patternKey) {
                         row.copy(
                             merchant = cleanMerchant,
+                            type = txType,
                             categoryId = categoryId,
                             confidence = 1.0f,
                             needsClarification = false
@@ -460,7 +713,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                 state.copy(
                     stagedRows = updatedRows,
                     clarificationQueue = remainingQ,
-                    statusText = "Saved rule for \"$cleanMerchant\""
+                    statusText = "Saved rule for \"$cleanMerchant\" ($txType)"
                 )
             }
         }
@@ -630,7 +883,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch { repository.clearChat() }
     }
 
-    // --- Settings, Providers, 1-Tap Codex Auth & Native Local Models ---
+    // --- Settings, Dynamic Model Fetching, 1-Tap Codex Auth & Native Local Models ---
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         viewModelScope.launch { settingsRepo.update(transform) }
@@ -660,6 +913,74 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun refreshChatGptModels(silent: Boolean = false) {
+        viewModelScope.launch {
+            _fetchingModelsFor.value = AiProviderType.CHATGPT_OAUTH
+            val res = modelCatalogFetcher.fetchChatGptModels()
+            _fetchingModelsFor.value = null
+            res.onSuccess { list ->
+                if (!silent) {
+                    _syncState.value = SyncBannerState(message = "Loaded ${list.size} live ChatGPT model(s).")
+                }
+            }.onFailure { err ->
+                if (!silent) {
+                    _syncState.value = SyncBannerState(
+                        message = err.localizedMessage ?: "Failed to fetch ChatGPT models.",
+                        isError = true
+                    )
+                }
+            }
+        }
+    }
+
+    fun refreshGeminiModels(apiKey: String) {
+        viewModelScope.launch {
+            _fetchingModelsFor.value = AiProviderType.GEMINI_BYOK
+            val res = modelCatalogFetcher.fetchGeminiModels(apiKey)
+            _fetchingModelsFor.value = null
+            res.onSuccess { list ->
+                _syncState.value = SyncBannerState(message = "Loaded ${list.size} Gemini model(s).")
+            }.onFailure { err ->
+                _syncState.value = SyncBannerState(
+                    message = err.localizedMessage ?: "Failed to fetch Gemini models.",
+                    isError = true
+                )
+            }
+        }
+    }
+
+    fun refreshGroqModels(apiKey: String) {
+        viewModelScope.launch {
+            _fetchingModelsFor.value = AiProviderType.GROQ_BYOK
+            val res = modelCatalogFetcher.fetchGroqModels(apiKey)
+            _fetchingModelsFor.value = null
+            res.onSuccess { list ->
+                _syncState.value = SyncBannerState(message = "Loaded ${list.size} Groq model(s).")
+            }.onFailure { err ->
+                _syncState.value = SyncBannerState(
+                    message = err.localizedMessage ?: "Failed to fetch Groq models.",
+                    isError = true
+                )
+            }
+        }
+    }
+
+    fun refreshCustomModels(baseUrl: String, apiKey: String) {
+        viewModelScope.launch {
+            _fetchingModelsFor.value = AiProviderType.CUSTOM_OPENAI
+            val res = modelCatalogFetcher.fetchCustomModels(baseUrl, apiKey)
+            _fetchingModelsFor.value = null
+            res.onSuccess { list ->
+                _syncState.value = SyncBannerState(message = "Loaded ${list.size} custom model(s).")
+            }.onFailure { err ->
+                _syncState.value = SyncBannerState(
+                    message = err.localizedMessage ?: "Failed to fetch custom models.",
+                    isError = true
+                )
+            }
+        }
+    }
+
     fun loginWithChatGpt(onLaunchBrowser: (Intent) -> Unit) {
         codexLoginJob?.cancel()
         codexLoginJob = viewModelScope.launch {
@@ -667,7 +988,8 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
             val res = chatGptOAuth.loginWithCodex(onLaunchBrowser)
             _codexLoginPending.value = false
             res.onSuccess { tok ->
-                _syncState.value = SyncBannerState(message = "Signed in to ChatGPT (${tok.accountLabel})")
+                _syncState.value = SyncBannerState(message = "Signed in to ChatGPT (${tok.accountLabel}) — fetching live models...")
+                refreshChatGptModels(silent = false)
             }.onFailure { err ->
                 if (err !is CancellationException) {
                     _syncState.value = SyncBannerState(
@@ -691,7 +1013,9 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                 chatGptAccessToken = "",
                 chatGptRefreshToken = "",
                 chatGptAccountId = "",
-                chatGptAccountLabel = ""
+                chatGptAccountLabel = "",
+                chatGptModelId = "",
+                cachedChatGptModelsJson = "[]"
             )
         }
         _syncState.value = SyncBannerState(message = "Signed out of ChatGPT")
@@ -764,6 +1088,40 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
             localModelManager.deleteDownloadedFile(model)
             _syncState.value = SyncBannerState(message = "Deleted ${model.displayName}")
         }
+    }
+
+    // --- In-App GitHub Release Updater ---
+
+    fun checkForUpdates(manual: Boolean) {
+        viewModelScope.launch {
+            appUpdateManager.checkForUpdates(manual = manual, postNotificationIfNew = !manual)
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val current = updateState.value
+        val release = when (current) {
+            is AppUpdateState.UpdateAvailable -> current.release
+            is AppUpdateState.ReadyToInstall -> {
+                appUpdateManager.triggerInstall(current.apkFile, current.release)
+                return
+            }
+            else -> return
+        }
+        updateDownloadJob?.cancel()
+        updateDownloadJob = viewModelScope.launch {
+            appUpdateManager.downloadAndInstall(release)
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateDownloadJob?.cancel()
+        appUpdateManager.cancelDownload()
+    }
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        updateSettings { it.copy(autoCheckUpdates = enabled) }
+        appUpdateManager.schedulePeriodicChecks(enabled)
     }
 
     // --- 16-Digit Account Cloud Backup (auto-connected to libresave.rehmthegreat.me) ---

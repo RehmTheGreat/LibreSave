@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -34,6 +35,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -48,28 +50,42 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.ModelDownloadStatus
 import com.example.ui.components.formatMoney
 import com.example.ui.viewmodel.LibreSaveViewModel
+import com.example.updater.AppUpdateState
 
 private enum class SettingsSubScreen(val title: String) {
     APPEARANCE("Appearance"),
     ACCOUNT_BACKUP("Account & Backup"),
     CLOUD_AI("Cloud AI & ChatGPT"),
     ON_DEVICE_MODELS("On-Device Models"),
-    BUDGET_CAPTURE("Budget & Capture")
+    BUDGET_CAPTURE("Budget & Capture"),
+    UPDATES("App Updates")
 }
 
 @Composable
 fun SettingsScreen(
     viewModel: LibreSaveViewModel,
+    openUpdatesRequest: Boolean = false,
+    onUpdatesRequestHandled: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val localModels by viewModel.localModels.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val rules by viewModel.rules.collectAsStateWithLifecycle()
+    val memories by viewModel.memories.collectAsStateWithLifecycle()
+    val ignoredRules by viewModel.ignoredAlertRules.collectAsStateWithLifecycle()
     val engineState by viewModel.localEngineState.collectAsStateWithLifecycle()
     val codexLoginPending by viewModel.codexLoginPending.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
 
     var activeSubScreen by rememberSaveable { mutableStateOf<SettingsSubScreen?>(null) }
+
+    LaunchedEffect(openUpdatesRequest) {
+        if (openUpdatesRequest) {
+            activeSubScreen = SettingsSubScreen.UPDATES
+            onUpdatesRequestHandled()
+        }
+    }
 
     BackHandler(enabled = activeSubScreen != null) {
         activeSubScreen = null
@@ -122,6 +138,12 @@ fun SettingsScreen(
                     settings = settings,
                     categories = categories,
                     rules = rules,
+                    memories = memories,
+                    ignoredRules = ignoredRules,
+                    viewModel = viewModel
+                )
+                SettingsSubScreen.UPDATES -> AppUpdatesSubScreen(
+                    settings = settings,
                     viewModel = viewModel
                 )
             }
@@ -169,6 +191,14 @@ fun SettingsScreen(
     }
 
     val budgetSubtitle = "Cap ${formatMoney(settings.monthlyCapMinor, settings.currencySymbol)} · ${categories.size} categories"
+
+    val updateSubtitle = when (val st = updateState) {
+        is AppUpdateState.UpdateAvailable -> "Update available: ${st.release.tagName}"
+        is AppUpdateState.Downloading -> "Downloading ${st.release.tagName} (${st.progressPercent}%)"
+        is AppUpdateState.ReadyToInstall -> "Ready to install ${st.release.tagName}"
+        else -> "v${viewModel.currentVersionName} · Auto-check ${if (settings.autoCheckUpdates) "on" else "off"}"
+    }
+    val highlightUpdate = updateState is AppUpdateState.UpdateAvailable || updateState is AppUpdateState.ReadyToInstall
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -233,6 +263,17 @@ fun SettingsScreen(
             )
         }
 
+        item(key = "tile_updates") {
+            SettingsCategoryRow(
+                icon = Icons.Filled.SystemUpdate,
+                title = "App Updates",
+                subtitle = updateSubtitle,
+                highlightSubtitle = highlightUpdate,
+                testTag = "settings_cat_updates",
+                onClick = { activeSubScreen = SettingsSubScreen.UPDATES }
+            )
+        }
+
         item(key = "tile_about") {
             Spacer(Modifier.height(4.dp))
             Surface(
@@ -254,7 +295,7 @@ fun SettingsScreen(
                     )
                     Spacer(Modifier.width(14.dp))
                     Column {
-                        Text("LibreSave v0.1.1", style = MaterialTheme.typography.titleSmall)
+                        Text("LibreSave v${viewModel.currentVersionName}", style = MaterialTheme.typography.titleSmall)
                         Text(
                             text = "FOSS · Local-first · BYOK & On-Device",
                             style = MaterialTheme.typography.bodySmall,
@@ -272,6 +313,7 @@ private fun SettingsCategoryRow(
     icon: ImageVector,
     title: String,
     subtitle: String,
+    highlightSubtitle: Boolean = false,
     testTag: String,
     onClick: () -> Unit
 ) {
@@ -310,7 +352,7 @@ private fun SettingsCategoryRow(
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (highlightSubtitle) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             Icon(

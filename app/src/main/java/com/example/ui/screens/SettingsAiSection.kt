@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Login
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -48,6 +50,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ai.LocalEngineState
 import com.example.data.model.LocalModelEntity
 import com.example.data.model.ModelDownloadStatus
@@ -65,6 +68,7 @@ internal fun CloudAiSubScreen(
     viewModel: LibreSaveViewModel
 ) {
     val context = LocalContext.current
+    val fetchingFor by viewModel.fetchingModelsFor.collectAsStateWithLifecycle()
 
     var geminiKey by remember(settings.geminiApiKey) { mutableStateOf(settings.geminiApiKey) }
     var geminiModel by remember(settings.geminiModelId) { mutableStateOf(settings.geminiModelId) }
@@ -76,16 +80,43 @@ internal fun CloudAiSubScreen(
     var customApiKey by remember(settings.customApiKey) { mutableStateOf(settings.customApiKey) }
     var customModelId by remember(settings.customModelId) { mutableStateOf(settings.customModelId) }
 
+    val chatGptModels = settings.cachedChatGptModels
+    val geminiModels = settings.cachedGeminiModels
+    val groqModels = settings.cachedGroqModels
+    val customModels = settings.cachedCustomModels
+
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 36.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 1. 1-Tap Login with ChatGPT (OpenAI Codex Auth)
+        // 1. 1-Tap Login with ChatGPT (OpenAI Codex Auth + Live Dynamic Model Fetcher)
         item(key = "card_chatgpt") {
             SectionCard {
-                Text("ChatGPT", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("ChatGPT", style = MaterialTheme.typography.titleMedium)
+                    if (settings.chatGptAccessToken.isNotBlank()) {
+                        if (fetchingFor == AiProviderType.CHATGPT_OAUTH) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            TextButton(
+                                onClick = { viewModel.refreshChatGptModels() },
+                                modifier = Modifier.testTag("refresh_chatgpt_models_btn")
+                            ) {
+                                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Fetch Models")
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
 
                 if (settings.chatGptAccessToken.isNotBlank()) {
                     Row(
@@ -100,7 +131,7 @@ internal fun CloudAiSubScreen(
                                 color = incomeColor()
                             )
                             Text(
-                                text = "Default model: ${settings.chatGptModelId}",
+                                text = "Selected: ${settings.chatGptModelId.ifBlank { "None (tap Fetch Models)" }}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -111,18 +142,33 @@ internal fun CloudAiSubScreen(
                         ) { Text("Sign Out") }
                     }
                     Spacer(Modifier.height(10.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(AppSettings.CHATGPT_MODELS, key = { it.first }) { (modelId, _) ->
-                            FilterChip(
-                                selected = settings.chatGptModelId == modelId,
-                                onClick = {
-                                    viewModel.updateSettings {
-                                        it.copy(chatGptModelId = modelId, activeProvider = AiProviderType.CHATGPT_OAUTH)
-                                    }
-                                },
-                                label = { Text(modelId) }
-                            )
+                    if (chatGptModels.isNotEmpty()) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(chatGptModels, key = { it.id }) { option ->
+                                FilterChip(
+                                    selected = settings.chatGptModelId == option.id,
+                                    onClick = {
+                                        viewModel.updateSettings {
+                                            it.copy(
+                                                chatGptModelId = option.id,
+                                                activeProvider = AiProviderType.CHATGPT_OAUTH
+                                            )
+                                        }
+                                    },
+                                    label = { Text(option.displayName.ifBlank { option.id }) }
+                                )
+                            }
                         }
+                    } else {
+                        Text(
+                            text = if (fetchingFor == AiProviderType.CHATGPT_OAUTH) {
+                                "Fetching live models from your ChatGPT account..."
+                            } else {
+                                "Tap Fetch Models to load the live models available on your account."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 } else if (codexLoginPending) {
                     Row(
@@ -152,7 +198,7 @@ internal fun CloudAiSubScreen(
             }
         }
 
-        // 2. Gemini BYOK
+        // 2. Gemini BYOK + Live Model Fetcher
         item(key = "card_gemini") {
             SectionCard {
                 Text("Gemini API", style = MaterialTheme.typography.titleMedium)
@@ -169,27 +215,55 @@ internal fun CloudAiSubScreen(
                 OutlinedTextField(
                     value = geminiModel,
                     onValueChange = { geminiModel = it },
-                    label = { Text("Model") },
+                    label = { Text("Model ID") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Spacer(Modifier.height(10.dp))
-                FilledTonalButton(
-                    onClick = {
-                        viewModel.updateSettings {
-                            it.copy(
-                                geminiApiKey = geminiKey.trim(),
-                                geminiModelId = geminiModel.trim().ifBlank { "gemini-3.5-flash-lite" }
+                if (geminiModels.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(geminiModels, key = { it.id }) { m ->
+                            FilterChip(
+                                selected = geminiModel == m.id,
+                                onClick = {
+                                    geminiModel = m.id
+                                    viewModel.updateSettings { it.copy(geminiModelId = m.id) }
+                                },
+                                label = { Text(m.id) }
                             )
                         }
-                        Toast.makeText(context, "Saved Gemini", Toast.LENGTH_SHORT).show()
-                    },
-                    modifier = Modifier.fillMaxWidth().testTag("save_gemini_btn")
-                ) { Text("Save Gemini") }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { viewModel.refreshGeminiModels(geminiKey) },
+                        enabled = geminiKey.isNotBlank() && fetchingFor != AiProviderType.GEMINI_BYOK,
+                        modifier = Modifier.weight(1f).testTag("fetch_gemini_models_btn")
+                    ) {
+                        if (fetchingFor == AiProviderType.GEMINI_BYOK) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text("Fetch Models")
+                        }
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            viewModel.updateSettings {
+                                it.copy(
+                                    geminiApiKey = geminiKey.trim(),
+                                    geminiModelId = geminiModel.trim()
+                                )
+                            }
+                            Toast.makeText(context, "Saved Gemini", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.weight(1f).testTag("save_gemini_btn")
+                    ) { Text("Save") }
+                }
             }
         }
 
-        // 3. Groq BYOK
+        // 3. Groq BYOK + Live Model Fetcher
         item(key = "card_groq") {
             SectionCard {
                 Text("Groq API", style = MaterialTheme.typography.titleMedium)
@@ -206,27 +280,55 @@ internal fun CloudAiSubScreen(
                 OutlinedTextField(
                     value = groqModel,
                     onValueChange = { groqModel = it },
-                    label = { Text("Model") },
+                    label = { Text("Model ID") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Spacer(Modifier.height(10.dp))
-                FilledTonalButton(
-                    onClick = {
-                        viewModel.updateSettings {
-                            it.copy(
-                                groqApiKey = groqKey.trim(),
-                                groqModelId = groqModel.trim().ifBlank { "qwen3.8-27b" }
+                if (groqModels.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(groqModels, key = { it.id }) { m ->
+                            FilterChip(
+                                selected = groqModel == m.id,
+                                onClick = {
+                                    groqModel = m.id
+                                    viewModel.updateSettings { it.copy(groqModelId = m.id) }
+                                },
+                                label = { Text(m.id) }
                             )
                         }
-                        Toast.makeText(context, "Saved Groq", Toast.LENGTH_SHORT).show()
-                    },
-                    modifier = Modifier.fillMaxWidth().testTag("save_groq_btn")
-                ) { Text("Save Groq") }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { viewModel.refreshGroqModels(groqKey) },
+                        enabled = groqKey.isNotBlank() && fetchingFor != AiProviderType.GROQ_BYOK,
+                        modifier = Modifier.weight(1f).testTag("fetch_groq_models_btn")
+                    ) {
+                        if (fetchingFor == AiProviderType.GROQ_BYOK) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text("Fetch Models")
+                        }
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            viewModel.updateSettings {
+                                it.copy(
+                                    groqApiKey = groqKey.trim(),
+                                    groqModelId = groqModel.trim()
+                                )
+                            }
+                            Toast.makeText(context, "Saved Groq", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.weight(1f).testTag("save_groq_btn")
+                    ) { Text("Save") }
+                }
             }
         }
 
-        // 4. Custom OpenAI-Compatible Provider
+        // 4. Custom OpenAI-Compatible Provider + Live Model Fetcher
         item(key = "card_custom") {
             SectionCard {
                 Text("Custom Provider", style = MaterialTheme.typography.titleMedium)
@@ -263,21 +365,49 @@ internal fun CloudAiSubScreen(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Spacer(Modifier.height(10.dp))
-                FilledTonalButton(
-                    onClick = {
-                        viewModel.updateSettings {
-                            it.copy(
-                                customProviderName = customName.trim().ifBlank { "Custom Provider" },
-                                customBaseUrl = customBaseUrl.trim(),
-                                customApiKey = customApiKey.trim(),
-                                customModelId = customModelId.trim()
+                if (customModels.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(customModels, key = { it.id }) { m ->
+                            FilterChip(
+                                selected = customModelId == m.id,
+                                onClick = {
+                                    customModelId = m.id
+                                    viewModel.updateSettings { it.copy(customModelId = m.id) }
+                                },
+                                label = { Text(m.id) }
                             )
                         }
-                        Toast.makeText(context, "Saved Custom Provider", Toast.LENGTH_SHORT).show()
-                    },
-                    modifier = Modifier.fillMaxWidth().testTag("save_custom_provider_btn")
-                ) { Text("Save Custom Provider") }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { viewModel.refreshCustomModels(customBaseUrl, customApiKey) },
+                        enabled = customBaseUrl.isNotBlank() && fetchingFor != AiProviderType.CUSTOM_OPENAI,
+                        modifier = Modifier.weight(1f).testTag("fetch_custom_models_btn")
+                    ) {
+                        if (fetchingFor == AiProviderType.CUSTOM_OPENAI) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text("Fetch Models")
+                        }
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            viewModel.updateSettings {
+                                it.copy(
+                                    customProviderName = customName.trim().ifBlank { "Custom Provider" },
+                                    customBaseUrl = customBaseUrl.trim(),
+                                    customApiKey = customApiKey.trim(),
+                                    customModelId = customModelId.trim()
+                                )
+                            }
+                            Toast.makeText(context, "Saved Custom Provider", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.weight(1f).testTag("save_custom_provider_btn")
+                    ) { Text("Save") }
+                }
             }
         }
     }
@@ -290,6 +420,8 @@ internal fun OnDeviceModelsSubScreen(
     engineState: LocalEngineState,
     viewModel: LibreSaveViewModel
 ) {
+    val activeDownloads by viewModel.activeDownloads.collectAsStateWithLifecycle()
+
     val ggufPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importGgufFromUri(uri)
     }
@@ -298,13 +430,16 @@ internal fun OnDeviceModelsSubScreen(
     val idleOptions = remember { listOf(30, 90, 180) }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         items(localModels, key = { it.id }) { model ->
-            val isDownloaded = model.status == ModelDownloadStatus.READY && model.localFilePath.isNotBlank()
-            val isDownloading = model.status == ModelDownloadStatus.DOWNLOADING
+            val live = activeDownloads[model.id]
+            val isDownloaded = model.status == ModelDownloadStatus.READY && model.localFilePath.isNotBlank() && live == null
+            val isDownloading = live != null || model.status == ModelDownloadStatus.DOWNLOADING
             val isLive = (engineState as? LocalEngineState.Loaded)?.modelId == model.id
 
             SectionCard {
@@ -342,22 +477,41 @@ internal fun OnDeviceModelsSubScreen(
 
                 when {
                     isDownloading -> {
-                        LinearProgressIndicator(
-                            progress = { (model.progressPercent / 100f).coerceIn(0.02f, 1f) },
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                        val pct = live?.progressPercent ?: model.progressPercent
+                        val indeterminate = live?.indeterminate ?: (pct == 0)
+                        if (indeterminate) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        } else {
+                            LinearProgressIndicator(
+                                progress = { (pct / 100f).coerceIn(0.01f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                         Spacer(Modifier.height(6.dp))
+                        val progressText = when {
+                            live == null -> "Downloading $pct%"
+                            live.indeterminate -> live.stage
+                            live.totalBytes > 0L -> {
+                                val doneMb = live.downloadedBytes / (1024L * 1024L)
+                                val totalMb = (live.totalBytes / (1024L * 1024L)).coerceAtLeast(1L)
+                                "${doneMb} / ${totalMb} MB · $pct%"
+                            }
+                            else -> "${live.downloadedBytes / (1024L * 1024L)} MB downloaded"
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Downloading ${model.progressPercent}%",
+                                text = progressText,
                                 style = MaterialTheme.typography.labelSmall,
                                 fontFamily = MonoFontFamily
                             )
-                            TextButton(onClick = { viewModel.cancelLocalModelDownload(model.id) }) {
+                            TextButton(
+                                onClick = { viewModel.cancelLocalModelDownload(model.id) },
+                                modifier = Modifier.testTag("cancel_local_${model.id}")
+                            ) {
                                 Icon(Icons.Filled.Close, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Cancel")

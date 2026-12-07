@@ -3,6 +3,7 @@ package com.example.capture
 import com.example.data.model.AlertStatus
 import com.example.data.model.RawAlertEntity
 import com.example.data.model.TxSource
+import com.example.data.model.TxType
 import com.example.data.repository.LedgerRepository
 
 data class AlertIngestionResult(
@@ -20,6 +21,27 @@ class AlertIngestionManager(private val repository: LedgerRepository) {
         body: String,
         timestampMillis: Long = System.currentTimeMillis()
     ): AlertIngestionResult {
+        // 1. Check user-defined Ignore Rules first (e.g. blocked spam senders or promo keywords)
+        val ignoredRule = repository.findMatchingIgnoredRule(sourceOrigin, title, body)
+        if (ignoredRule != null) {
+            repository.logRawAlert(
+                RawAlertEntity(
+                    sourceType = sourceType,
+                    sourceOrigin = sourceOrigin,
+                    title = title,
+                    body = body,
+                    receivedAt = timestampMillis,
+                    status = AlertStatus.IGNORED
+                )
+            )
+            return AlertIngestionResult(
+                status = AlertStatus.IGNORED,
+                transactionId = null,
+                summary = "Blocked by ignore rule: ${ignoredRule.displayLabel}"
+            )
+        }
+
+        // 2. Hardened anti-spam + banking-evidence parser
         val parsed = BankAlertParser.parse(title = title, body = body, origin = sourceOrigin)
         if (parsed == null) {
             repository.logRawAlert(
@@ -35,20 +57,25 @@ class AlertIngestionManager(private val repository: LedgerRepository) {
             return AlertIngestionResult(
                 status = AlertStatus.IGNORED,
                 transactionId = null,
-                summary = "Ignored (not a financial debit/credit alert)"
+                summary = "Ignored (promo, OTP, or non-transaction alert)"
             )
         }
 
-        // Apply learned merchant rules first
+        // 3. Apply user-learned merchant rules (which can override merchant, category, AND txType!)
         val matchedRule = repository.findMatchingRule("${parsed.merchant} $body")
         val finalMerchant = matchedRule?.displayMerchant ?: parsed.merchant
         val finalCategory = matchedRule?.categoryId ?: parsed.suggestedCategoryId
-        val needsReview = matchedRule == null && finalCategory == "other"
+        val finalType = matchedRule?.targetTxType ?: parsed.type
+        val needsReview = if (matchedRule != null) {
+            false
+        } else {
+            parsed.needsReview || finalCategory == "other"
+        }
 
         val txSource = if (sourceType == "SMS") TxSource.SMS else TxSource.NOTIFICATION
         val dedupeHash = LedgerRepository.buildDedupeHash(
             amountMinor = parsed.amountMinor,
-            type = parsed.type,
+            type = finalType,
             merchant = finalMerchant,
             timestampMillis = timestampMillis,
             allowDuplicateManual = false
@@ -56,7 +83,7 @@ class AlertIngestionManager(private val repository: LedgerRepository) {
 
         val insertedId = repository.addTransaction(
             amountMinor = parsed.amountMinor,
-            type = parsed.type,
+            type = finalType,
             merchant = finalMerchant,
             categoryId = finalCategory,
             note = "Auto-captured from $sourceType ($sourceOrigin)",
@@ -83,15 +110,20 @@ class AlertIngestionManager(private val repository: LedgerRepository) {
                 status = finalStatus,
                 parsedAmountMinor = parsed.amountMinor,
                 parsedMerchant = finalMerchant,
-                parsedType = parsed.type,
+                parsedType = finalType,
                 linkedTransactionId = insertedId.takeIf { it > 0L }
             )
         )
 
+        val typeLabel = when (finalType) {
+            TxType.INCOME -> "income"
+            TxType.NON_EXPENSE -> "non-expense"
+            else -> "expense"
+        }
         val summary = when (finalStatus) {
             AlertStatus.DUPLICATE -> "Duplicate skipped: $finalMerchant"
-            AlertStatus.NEEDS_REVIEW -> "Imported (needs category review): $finalMerchant"
-            else -> "Imported ${parsed.type.lowercase()}: $finalMerchant"
+            AlertStatus.NEEDS_REVIEW -> "Imported $typeLabel (needs review): $finalMerchant"
+            else -> "Imported $typeLabel: $finalMerchant"
         }
 
         return AlertIngestionResult(

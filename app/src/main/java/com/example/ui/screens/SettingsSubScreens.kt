@@ -1,8 +1,12 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -15,6 +19,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,19 +29,29 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -57,7 +72,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.CategoryEntity
+import com.example.data.model.ClassificationMemoryEntity
+import com.example.data.model.IgnoreMatchType
+import com.example.data.model.IgnoredAlertRuleEntity
 import com.example.data.model.MerchantRuleEntity
 import com.example.data.model.TxType
 import com.example.data.prefs.AccentPalette
@@ -68,6 +88,8 @@ import com.example.ui.components.SectionCard
 import com.example.ui.components.incomeColor
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.viewmodel.LibreSaveViewModel
+import com.example.updater.AppUpdateManager
+import com.example.updater.AppUpdateState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -79,7 +101,9 @@ internal fun AppearanceSubScreen(
     viewModel: LibreSaveViewModel
 ) {
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -162,8 +186,10 @@ internal fun AccountBackupSubScreen(
     ) { uri -> if (uri != null) viewModel.importJsonFromUri(uri) }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 36.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
@@ -318,6 +344,8 @@ internal fun BudgetCaptureSubScreen(
     settings: AppSettings,
     categories: List<CategoryEntity>,
     rules: List<MerchantRuleEntity>,
+    memories: List<ClassificationMemoryEntity>,
+    ignoredRules: List<IgnoredAlertRuleEntity>,
     viewModel: LibreSaveViewModel
 ) {
     val context = LocalContext.current
@@ -326,11 +354,17 @@ internal fun BudgetCaptureSubScreen(
     }
     var newCategoryName by remember { mutableStateOf("") }
     var newCategoryType by remember { mutableStateOf(TxType.EXPENSE) }
+    var newMemoryText by remember { mutableStateOf("") }
+    var newIgnorePattern by remember { mutableStateOf("") }
+    var newIgnoreType by remember { mutableStateOf(IgnoreMatchType.SENDER) }
+    var purgeMatching by remember { mutableStateOf(true) }
     val currencyPresets = remember { listOf("$", "€", "£", "₹", "Rs", "AED", "¥") }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 36.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
@@ -376,7 +410,7 @@ internal fun BudgetCaptureSubScreen(
 
         item {
             SectionCard {
-                Text("Auto-Capture", style = MaterialTheme.typography.titleMedium)
+                Text("Auto-Capture & Classification", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(6.dp))
                 SettingsToggleRow(
                     title = "Bank App Notifications",
@@ -388,6 +422,15 @@ internal fun BudgetCaptureSubScreen(
                     checked = settings.autoCaptureSms,
                     onCheckedChange = { on -> viewModel.updateSettings { it.copy(autoCaptureSms = on) } }
                 )
+                Spacer(Modifier.height(8.dp))
+                FilledTonalButton(
+                    onClick = viewModel::reclassifyUncategorized,
+                    modifier = Modifier.fillMaxWidth().testTag("reclassify_uncategorized_btn")
+                ) {
+                    Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Reclassify Uncategorized Entries")
+                }
             }
         }
 
@@ -395,7 +438,7 @@ internal fun BudgetCaptureSubScreen(
             SectionCard {
                 Text("Custom Categories (${categories.size})", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(
                         selected = newCategoryType == TxType.EXPENSE,
                         onClick = { newCategoryType = TxType.EXPENSE },
@@ -405,6 +448,11 @@ internal fun BudgetCaptureSubScreen(
                         selected = newCategoryType == TxType.INCOME,
                         onClick = { newCategoryType = TxType.INCOME },
                         label = { Text("Income") }
+                    )
+                    FilterChip(
+                        selected = newCategoryType == TxType.NON_EXPENSE,
+                        onClick = { newCategoryType = TxType.NON_EXPENSE },
+                        label = { Text("Transfer") }
                     )
                 }
                 Spacer(Modifier.height(6.dp))
@@ -433,12 +481,143 @@ internal fun BudgetCaptureSubScreen(
             }
         }
 
+        // Personal Classification Memories (also taught conversationally via Agent)
+        item {
+            SectionCard {
+                Text("Classification Memories (${memories.size})", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Personal notes learned from Agent chat or added here to tailor classification to you.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = newMemoryText,
+                        onValueChange = { newMemoryText = it },
+                        label = { Text("e.g. Transfers to Ali are rent") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            if (newMemoryText.isNotBlank()) {
+                                viewModel.addClassificationMemory(newMemoryText)
+                                newMemoryText = ""
+                            }
+                        },
+                        enabled = newMemoryText.isNotBlank()
+                    ) { Text("Save") }
+                }
+                if (memories.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    memories.take(15).forEach { mem ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = mem.memoryText,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = { viewModel.deleteClassificationMemory(mem.id) }) {
+                                Icon(Icons.Filled.Delete, contentDescription = "Delete memory", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Blocked Spam / Promo Senders & Keywords
+        item {
+            SectionCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.Block, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Blocked Promo / Spam Alerts (${ignoredRules.size})", style = MaterialTheme.typography.titleMedium)
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = newIgnoreType == IgnoreMatchType.SENDER,
+                        onClick = { newIgnoreType = IgnoreMatchType.SENDER },
+                        label = { Text("Sender") }
+                    )
+                    FilterChip(
+                        selected = newIgnoreType == IgnoreMatchType.KEYWORD,
+                        onClick = { newIgnoreType = IgnoreMatchType.KEYWORD },
+                        label = { Text("Keyword") }
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = newIgnorePattern,
+                        onValueChange = { newIgnorePattern = it },
+                        label = { Text("Sender or promo word (e.g. ZONG)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f).testTag("ignore_rule_input")
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            if (newIgnorePattern.trim().length >= 2) {
+                                viewModel.addIgnoredAlertRule(newIgnorePattern, newIgnoreType, purgeMatching)
+                                newIgnorePattern = ""
+                            }
+                        },
+                        enabled = newIgnorePattern.trim().length >= 2
+                    ) { Text("Block") }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = purgeMatching, onCheckedChange = { purgeMatching = it })
+                    Text(
+                        text = "Also delete existing matching transactions",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (ignoredRules.isNotEmpty()) {
+                    ignoredRules.take(15).forEach { rule ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${rule.matchType}: ${rule.displayLabel}",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = { viewModel.deleteIgnoredAlertRule(rule.id) }) {
+                                Icon(Icons.Filled.Delete, contentDescription = "Unblock", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (rules.isNotEmpty()) {
             item {
                 SectionCard {
                     Text("Learned Merchant Rules (${rules.size})", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(6.dp))
                     rules.take(20).forEach { rule ->
+                        val typeBadge = rule.targetTxType?.let { " [$it]" }.orEmpty()
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -446,7 +625,7 @@ internal fun BudgetCaptureSubScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("${rule.displayMerchant} → ${rule.categoryId}", style = MaterialTheme.typography.bodyMedium)
+                                Text("${rule.displayMerchant} → ${rule.categoryId}$typeBadge", style = MaterialTheme.typography.bodyMedium)
                                 Text(
                                     text = rule.normalizedPattern,
                                     style = MaterialTheme.typography.labelSmall,
@@ -459,6 +638,232 @@ internal fun BudgetCaptureSubScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun AppUpdatesSubScreen(
+    settings: AppSettings,
+    viewModel: LibreSaveViewModel
+) {
+    val context = LocalContext.current
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.setAutoCheckUpdates(true)
+        } else {
+            viewModel.setAutoCheckUpdates(true)
+            Toast.makeText(context, "Auto-check enabled (enable Notifications to receive update alerts).", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 36.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            SectionCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Filled.SystemUpdate,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text("LibreSave v${viewModel.currentVersionName}", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            text = "Direct updates from GitHub Releases",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+
+                when (val st = updateState) {
+                    AppUpdateState.Idle -> {
+                        Text(
+                            text = "Tap below to check for the latest release on GitHub.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    AppUpdateState.Checking -> {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text("Checking GitHub Releases...", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    is AppUpdateState.UpToDate -> {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = incomeColor(), modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "You're on the latest version (v${st.currentVersion}).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = incomeColor()
+                            )
+                        }
+                    }
+                    is AppUpdateState.UpdateAvailable -> {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                val sizeLabel = if (st.release.apkSizeBytes > 0L) {
+                                    " · ${st.release.apkSizeBytes / (1024L * 1024L)} MB"
+                                } else ""
+                                Text(
+                                    text = "New Release: ${st.release.tagName}$sizeLabel",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                if (st.release.releaseNotes.isNotBlank()) {
+                                    Text(
+                                        text = st.release.releaseNotes.take(400),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Button(
+                                    onClick = viewModel::downloadAndInstallUpdate,
+                                    modifier = Modifier.fillMaxWidth().testTag("download_install_update_btn")
+                                ) {
+                                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Download & Install ${st.release.tagName}")
+                                }
+                            }
+                        }
+                    }
+                    is AppUpdateState.Downloading -> {
+                        Text(
+                            text = "Downloading ${st.release.tagName}...",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        if (st.totalBytes > 0L) {
+                            LinearProgressIndicator(
+                                progress = { (st.progressPercent / 100f).coerceIn(0.01f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val doneMb = st.downloadedBytes / (1024L * 1024L)
+                            val label = if (st.totalBytes > 0L) {
+                                val totalMb = (st.totalBytes / (1024L * 1024L)).coerceAtLeast(1L)
+                                "$doneMb / $totalMb MB · ${st.progressPercent}%"
+                            } else {
+                                "$doneMb MB downloaded"
+                            }
+                            Text(label, style = MaterialTheme.typography.labelSmall, fontFamily = MonoFontFamily)
+                            TextButton(onClick = viewModel::cancelUpdateDownload) {
+                                Icon(Icons.Filled.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Cancel")
+                            }
+                        }
+                    }
+                    is AppUpdateState.ReadyToInstall -> {
+                        Text(
+                            text = if (st.needsUnknownSourcesPermission) {
+                                "Allow LibreSave to install unknown apps in Android Settings, then tap Install Update below."
+                            } else {
+                                "${st.release.tagName} downloaded and ready to install."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Button(
+                            onClick = viewModel::downloadAndInstallUpdate,
+                            modifier = Modifier.fillMaxWidth().testTag("install_downloaded_apk_btn")
+                        ) {
+                            Text("Install ${st.release.tagName}")
+                        }
+                    }
+                    is AppUpdateState.Error -> {
+                        Text(
+                            text = st.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(
+                        onClick = { viewModel.checkForUpdates(manual = true) },
+                        enabled = updateState !is AppUpdateState.Checking && updateState !is AppUpdateState.Downloading,
+                        modifier = Modifier.weight(1f).testTag("check_updates_now_btn")
+                    ) {
+                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Check Now")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val url = settings.latestReleaseUrl.ifBlank { AppUpdateManager.RELEASES_PAGE_URL }
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("GitHub")
+                    }
+                }
+            }
+        }
+
+        item {
+            SectionCard {
+                SettingsToggleRow(
+                    title = "Auto-Check & Notify",
+                    subtitle = "Periodically check GitHub Releases and post a notification when a new update is ready",
+                    checked = settings.autoCheckUpdates,
+                    onCheckedChange = { enabled ->
+                        if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.POST_NOTIFICATIONS
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (!granted) {
+                                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                return@SettingsToggleRow
+                            }
+                        }
+                        viewModel.setAutoCheckUpdates(enabled)
+                    }
+                )
             }
         }
     }

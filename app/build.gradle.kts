@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.libresave.xkmqvr"
     minSdk = 24
     targetSdk = 36
-    versionCode = 2
-    versionName = "0.1.1"
+    versionCode = (project.findProperty("appVersionCode") as? String)?.toIntOrNull() ?: 3
+    versionName = (project.findProperty("appVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "0.2.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -124,6 +124,7 @@ dependencies {
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   implementation(libs.llamacpp.kotlin)
+  implementation(libs.androidx.work.runtime.ktx)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)

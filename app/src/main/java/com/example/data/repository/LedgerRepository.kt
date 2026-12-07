@@ -3,6 +3,9 @@ package com.example.data.repository
 import com.example.data.local.LibreSaveDatabase
 import com.example.data.model.CategoryEntity
 import com.example.data.model.ChatMessageEntity
+import com.example.data.model.ClassificationMemoryEntity
+import com.example.data.model.IgnoreMatchType
+import com.example.data.model.IgnoredAlertRuleEntity
 import com.example.data.model.LocalModelEntity
 import com.example.data.model.LocalRuntimeType
 import com.example.data.model.MerchantRuleEntity
@@ -13,6 +16,7 @@ import com.example.data.model.TxSource
 import com.example.data.model.TxType
 import com.example.data.prefs.AccentPalette
 import com.example.data.prefs.AiProviderType
+import com.example.data.prefs.AppSettings
 import com.example.data.prefs.AppSettingsRepository
 import com.example.data.prefs.ThemeMode
 import kotlinx.coroutines.flow.Flow
@@ -31,23 +35,32 @@ class LedgerRepository(
     val transactionsFlow: Flow<List<TransactionEntity>> = db.transactionDao().observeAll()
     val categoriesFlow: Flow<List<CategoryEntity>> = db.categoryDao().observeAll()
     val rulesFlow: Flow<List<MerchantRuleEntity>> = db.merchantRuleDao().observeAll()
+    val memoriesFlow: Flow<List<ClassificationMemoryEntity>> = db.classificationMemoryDao().observeAll()
+    val ignoredAlertRulesFlow: Flow<List<IgnoredAlertRuleEntity>> = db.ignoredAlertRuleDao().observeAll()
     val alertsFlow: Flow<List<RawAlertEntity>> = db.rawAlertDao().observeRecent()
     val chatMessagesFlow: Flow<List<ChatMessageEntity>> = db.chatMessageDao().observeAll()
     val localModelsFlow: Flow<List<LocalModelEntity>> = db.localModelDao().observeAll()
     val needsReviewFlow: Flow<List<TransactionEntity>> = db.transactionDao().observeNeedsReview()
 
     suspend fun ensureSeeded() {
-        if (db.categoryDao().getAllOnce().isEmpty()) {
-            db.categoryDao().upsertAll(LibreSaveDatabase.defaultCategories)
+        val existingCats = db.categoryDao().getAllOnce()
+        val existingCatIds = existingCats.map { it.id }.toSet()
+        val missingCats = LibreSaveDatabase.defaultCategories.filterNot { it.id in existingCatIds }
+        if (missingCats.isNotEmpty()) {
+            db.categoryDao().upsertAll(missingCats)
         }
-        // Cleanly migrate v1.0 MediaPipe/localhost presets to v0.1.1 native GGUF presets
-        // without touching user's transactions, categories, rules, or custom imported GGUFs.
+        // Migrate existing "transfer" default category from EXPENSE -> NON_EXPENSE so transfers sit cleanly in Non-Expenses
+        val transferCat = existingCats.firstOrNull { it.id == "transfer" }
+        if (transferCat != null && transferCat.isDefault && transferCat.type != TxType.NON_EXPENSE) {
+            db.categoryDao().upsert(transferCat.copy(type = TxType.NON_EXPENSE))
+        }
+
+        // Cleanly migrate legacy presets & recover interrupted downloads across app restarts
         val existingModels = db.localModelDao().getAllOnce()
         existingModels.forEach { m ->
             if (m.id in LibreSaveDatabase.legacyLocalModelIds) {
                 db.localModelDao().deleteById(m.id)
             } else if (m.status == ModelDownloadStatus.DOWNLOADING) {
-                // Recover interrupted downloads across app restarts
                 db.localModelDao().updateDownloadState(m.id, ModelDownloadStatus.NOT_DOWNLOADED, 0, "", 0L)
             } else if (m.status == ModelDownloadStatus.READY && (m.localFilePath.isBlank() || !File(m.localFilePath).exists())) {
                 db.localModelDao().updateDownloadState(m.id, ModelDownloadStatus.NOT_DOWNLOADED, 0, "", 0L)
@@ -97,7 +110,16 @@ class LedgerRepository(
 
     suspend fun updateTransaction(tx: TransactionEntity) = db.transactionDao().update(tx)
 
+    suspend fun updateTransactionTypeAndCategory(id: Long, txType: String, categoryId: String): Int =
+        db.transactionDao().updateTypeAndCategory(id, txType, categoryId)
+
     suspend fun deleteTransaction(id: Long) = db.transactionDao().deleteById(id)
+
+    suspend fun deleteTransactionsMatchingPattern(pattern: String): Int {
+        val clean = pattern.trim()
+        if (clean.length < 2) return 0
+        return db.transactionDao().deleteMatchingPattern(clean)
+    }
 
     suspend fun addCustomCategory(name: String, type: String, colorHex: Long, iconKey: String = "label") {
         val slug = name.lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), "_").trim('_')
@@ -118,38 +140,121 @@ class LedgerRepository(
         val normalized = normalizePattern(merchantOrNarration)
         if (normalized.isBlank()) return null
         val rules = db.merchantRuleDao().getAllOnce()
-        return rules.firstOrNull { rule ->
-            normalized.contains(rule.normalizedPattern) || rule.normalizedPattern.contains(normalized)
+        val matched = rules.firstOrNull { rule ->
+            rule.normalizedPattern.length >= 2 &&
+                (normalized.contains(rule.normalizedPattern) || rule.normalizedPattern.contains(normalized))
         }
+        if (matched != null) {
+            runCatching { db.merchantRuleDao().incrementMatchCount(matched.id) }
+        }
+        return matched
     }
 
     suspend fun saveMerchantRuleAndApply(
         rawPattern: String,
         displayMerchant: String,
         categoryId: String,
+        targetTxType: String? = null,
         explanation: String = "",
         createdFrom: String = "AI_CLARIFY"
     ): Int {
         val normalized = normalizePattern(rawPattern)
         if (normalized.isBlank()) return 0
+        val cleanDisplay = displayMerchant.trim().ifEmpty { rawPattern.trim() }
+        val resolvedType = targetTxType?.uppercase(Locale.US)?.takeIf {
+            it == TxType.EXPENSE || it == TxType.INCOME || it == TxType.NON_EXPENSE
+        }
         db.merchantRuleDao().upsert(
             MerchantRuleEntity(
                 normalizedPattern = normalized,
-                displayMerchant = displayMerchant.trim().ifEmpty { rawPattern.trim() },
+                displayMerchant = cleanDisplay,
                 categoryId = categoryId,
+                targetTxType = resolvedType,
                 explanation = explanation.trim(),
                 createdFrom = createdFrom,
                 updatedAt = System.currentTimeMillis()
             )
         )
-        return db.transactionDao().recategorizeByPattern(
-            pattern = rawPattern.trim(),
-            displayMerchant = displayMerchant.trim().ifEmpty { rawPattern.trim() },
-            categoryId = categoryId
-        )
+        return if (resolvedType != null) {
+            db.transactionDao().recategorizeAndRetypeByPattern(
+                pattern = rawPattern.trim(),
+                displayMerchant = cleanDisplay,
+                categoryId = categoryId,
+                txType = resolvedType
+            )
+        } else {
+            db.transactionDao().recategorizeByPattern(
+                pattern = rawPattern.trim(),
+                displayMerchant = cleanDisplay,
+                categoryId = categoryId
+            )
+        }
     }
 
     suspend fun deleteRule(id: Long) = db.merchantRuleDao().deleteById(id)
+
+    // --- User Classification Memories (Conversational Learning) ---
+
+    suspend fun addClassificationMemory(text: String, createdFrom: String = "AGENT"): Long {
+        val clean = text.trim().take(240)
+        if (clean.isBlank()) return -1L
+        val existing = db.classificationMemoryDao().getAllOnce()
+        if (existing.any { it.memoryText.equals(clean, ignoreCase = true) }) return 0L
+        return db.classificationMemoryDao().insert(
+            ClassificationMemoryEntity(
+                memoryText = clean,
+                createdFrom = createdFrom,
+                createdAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun deleteClassificationMemory(id: Long) = db.classificationMemoryDao().deleteById(id)
+
+    suspend fun getAllMemoriesOnce(): List<ClassificationMemoryEntity> =
+        db.classificationMemoryDao().getAllOnce()
+
+    // --- User Ignored Alert Rules (Anti-Spam / Promo Blocking) ---
+
+    suspend fun addIgnoredAlertRule(
+        pattern: String,
+        matchType: String = IgnoreMatchType.SENDER,
+        reason: String = "Blocked promo / spam"
+    ): Long {
+        val normalized = normalizePattern(pattern)
+        if (normalized.length < 2) return -1L
+        return db.ignoredAlertRuleDao().upsert(
+            IgnoredAlertRuleEntity(
+                normalizedPattern = normalized,
+                displayLabel = pattern.trim().take(48),
+                matchType = if (matchType.equals(IgnoreMatchType.KEYWORD, ignoreCase = true)) {
+                    IgnoreMatchType.KEYWORD
+                } else {
+                    IgnoreMatchType.SENDER
+                },
+                reason = reason.trim().take(120),
+                createdAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun deleteIgnoredAlertRule(id: Long) = db.ignoredAlertRuleDao().deleteById(id)
+
+    suspend fun getAllIgnoredAlertRulesOnce(): List<IgnoredAlertRuleEntity> =
+        db.ignoredAlertRuleDao().getAllOnce()
+
+    suspend fun findMatchingIgnoredRule(origin: String, title: String, body: String): IgnoredAlertRuleEntity? {
+        val rules = db.ignoredAlertRuleDao().getAllOnce()
+        if (rules.isEmpty()) return null
+        val normOrigin = normalizePattern("$origin $title")
+        val normBody = normalizePattern("$origin $title $body")
+        return rules.firstOrNull { rule ->
+            when (rule.matchType) {
+                IgnoreMatchType.SENDER -> normOrigin.contains(rule.normalizedPattern)
+                else -> normBody.contains(rule.normalizedPattern)
+            }
+        }
+    }
 
     suspend fun logRawAlert(alert: RawAlertEntity): Long = db.rawAlertDao().insert(alert)
 
@@ -174,6 +279,9 @@ class LedgerRepository(
     suspend fun upsertLocalModel(model: LocalModelEntity) = db.localModelDao().upsert(model)
     suspend fun deleteLocalModel(id: String) = db.localModelDao().deleteById(id)
 
+    suspend fun updateLocalModelDownloadUrl(id: String, downloadUrl: String) =
+        db.localModelDao().updateDownloadUrl(id, downloadUrl)
+
     suspend fun updateLocalModelDownload(
         id: String,
         status: String,
@@ -187,10 +295,12 @@ class LedgerRepository(
         val transactions = db.transactionDao().getAllOnce()
         val categories = db.categoryDao().getAllOnce()
         val rules = db.merchantRuleDao().getAllOnce()
+        val memories = db.classificationMemoryDao().getAllOnce()
+        val ignoredRules = db.ignoredAlertRuleDao().getAllOnce()
         val localModels = db.localModelDao().getAllOnce()
 
         val root = JSONObject()
-        root.put("schemaVersion", 2)
+        root.put("schemaVersion", 3)
         root.put("app", "LibreSave")
         root.put("exportedAt", System.currentTimeMillis())
 
@@ -246,6 +356,7 @@ class LedgerRepository(
                 put("normalizedPattern", r.normalizedPattern)
                 put("displayMerchant", r.displayMerchant)
                 put("categoryId", r.categoryId)
+                if (r.targetTxType != null) put("targetTxType", r.targetTxType)
                 put("explanation", r.explanation)
                 put("createdFrom", r.createdFrom)
                 put("matchCount", r.matchCount)
@@ -253,6 +364,28 @@ class LedgerRepository(
             })
         }
         root.put("merchantRules", rulesArr)
+
+        val memArr = JSONArray()
+        memories.forEach { m ->
+            memArr.put(JSONObject().apply {
+                put("memoryText", m.memoryText)
+                put("createdFrom", m.createdFrom)
+                put("createdAt", m.createdAt)
+            })
+        }
+        root.put("classificationMemories", memArr)
+
+        val ignArr = JSONArray()
+        ignoredRules.forEach { r ->
+            ignArr.put(JSONObject().apply {
+                put("normalizedPattern", r.normalizedPattern)
+                put("displayLabel", r.displayLabel)
+                put("matchType", r.matchType)
+                put("reason", r.reason)
+                put("createdAt", r.createdAt)
+            })
+        }
+        root.put("ignoredAlertRules", ignArr)
 
         val txArr = JSONArray()
         transactions.forEach { t ->
@@ -323,6 +456,7 @@ class LedgerRepository(
                         normalizedPattern = o.getString("normalizedPattern"),
                         displayMerchant = o.getString("displayMerchant"),
                         categoryId = o.getString("categoryId"),
+                        targetTxType = o.optString("targetTxType", "").takeIf { it.isNotBlank() },
                         explanation = o.optString("explanation", ""),
                         createdFrom = o.optString("createdFrom", "BACKUP"),
                         matchCount = o.optInt("matchCount", 1),
@@ -332,6 +466,47 @@ class LedgerRepository(
             }
             db.merchantRuleDao().upsertAll(rules)
             restoredRules = rules.size
+        }
+
+        val memArr = root.optJSONArray("classificationMemories")
+        if (memArr != null) {
+            val existing = db.classificationMemoryDao().getAllOnce().map { it.memoryText.lowercase(Locale.US) }.toSet()
+            val toAdd = mutableListOf<ClassificationMemoryEntity>()
+            for (i in 0 until memArr.length()) {
+                val o = memArr.getJSONObject(i)
+                val txt = o.optString("memoryText", "").trim()
+                if (txt.isNotBlank() && txt.lowercase(Locale.US) !in existing) {
+                    toAdd.add(
+                        ClassificationMemoryEntity(
+                            memoryText = txt,
+                            createdFrom = o.optString("createdFrom", "BACKUP"),
+                            createdAt = o.optLong("createdAt", System.currentTimeMillis())
+                        )
+                    )
+                }
+            }
+            if (toAdd.isNotEmpty()) db.classificationMemoryDao().insertAll(toAdd)
+        }
+
+        val ignArr = root.optJSONArray("ignoredAlertRules")
+        if (ignArr != null) {
+            val list = mutableListOf<IgnoredAlertRuleEntity>()
+            for (i in 0 until ignArr.length()) {
+                val o = ignArr.getJSONObject(i)
+                val pat = o.optString("normalizedPattern", "").trim()
+                if (pat.isNotBlank()) {
+                    list.add(
+                        IgnoredAlertRuleEntity(
+                            normalizedPattern = pat,
+                            displayLabel = o.optString("displayLabel", pat),
+                            matchType = o.optString("matchType", IgnoreMatchType.SENDER),
+                            reason = o.optString("reason", "Restored rule"),
+                            createdAt = o.optLong("createdAt", System.currentTimeMillis())
+                        )
+                    )
+                }
+            }
+            if (list.isNotEmpty()) db.ignoredAlertRuleDao().upsertAll(list)
         }
 
         val txArr = root.optJSONArray("transactions")
@@ -420,7 +595,7 @@ class LedgerRepository(
                     chatGptRefreshToken = s.optString("chatGptRefreshToken", current.chatGptRefreshToken),
                     chatGptAccountId = s.optString("chatGptAccountId", current.chatGptAccountId),
                     chatGptAccountLabel = s.optString("chatGptAccountLabel", current.chatGptAccountLabel),
-                    chatGptModelId = s.optString("chatGptModelId", current.chatGptModelId).ifBlank { "gpt-6-luna" },
+                    chatGptModelId = AppSettings.cleanChatGptModelId(s.optString("chatGptModelId", current.chatGptModelId)),
                     customProviderName = s.optString("customProviderName", current.customProviderName),
                     customBaseUrl = s.optString("customBaseUrl", current.customBaseUrl),
                     customApiKey = s.optString("customApiKey", current.customApiKey),

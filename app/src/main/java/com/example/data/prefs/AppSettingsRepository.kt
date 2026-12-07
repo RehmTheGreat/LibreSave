@@ -15,11 +15,20 @@ import com.example.data.local.LibreSaveDatabase
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "libresave_settings")
 
 enum class ThemeMode { SYSTEM, DARK, LIGHT }
 enum class AccentPalette { SAGE, SLATE, AMBER, CORAL }
+
+data class RemoteModelOption(
+    val id: String,
+    val displayName: String = id,
+    val description: String = "",
+    val isDefault: Boolean = false
+)
 
 enum class AiProviderType(val displayName: String) {
     GEMINI_BYOK("Gemini"),
@@ -46,29 +55,35 @@ data class AppSettings(
     val amoledBlack: Boolean = false,
     val accentPalette: AccentPalette = AccentPalette.SAGE,
     val compactMode: Boolean = false,
-    val currencySymbol: String = "$",
-    val monthlyCapMinor: Long = 200_000L, // $2,000.00 default
+    val currencySymbol: String = "Rs",
+    val monthlyCapMinor: Long = 200_000L,
 
     // Automatic Bank Capture
     val autoCaptureNotifications: Boolean = true,
     val autoCaptureSms: Boolean = true,
     val watchedPackages: Set<String> = emptySet(),
 
-    // AI Model Picker & BYOK / Codex Credentials
+    // AI Model Picker & BYOK / Codex Credentials (NO hardcoded ChatGPT model list)
     val activeProvider: AiProviderType = AiProviderType.GEMINI_BYOK,
     val geminiApiKey: String = "",
-    val geminiModelId: String = "gemini-3.5-flash-lite",
+    val geminiModelId: String = "",
     val groqApiKey: String = "",
-    val groqModelId: String = "qwen3.8-27b",
+    val groqModelId: String = "",
     val chatGptAccessToken: String = "",
     val chatGptRefreshToken: String = "",
     val chatGptAccountId: String = "",
     val chatGptAccountLabel: String = "",
-    val chatGptModelId: String = "gpt-6-luna",
+    val chatGptModelId: String = "",
     val customProviderName: String = "Custom OpenAI",
     val customBaseUrl: String = "https://openrouter.ai/api/v1",
     val customApiKey: String = "",
-    val customModelId: String = "qwen/qwen3-32b",
+    val customModelId: String = "",
+
+    // Dynamically fetched live model catalogs (serialized JSON arrays)
+    val cachedChatGptModelsJson: String = "[]",
+    val cachedGeminiModelsJson: String = "[]",
+    val cachedGroqModelsJson: String = "[]",
+    val cachedCustomModelsJson: String = "[]",
 
     // On-device Native GGUF Inference
     val activeLocalModelId: String = LibreSaveDatabase.MODEL_LFM3_ID,
@@ -81,16 +96,77 @@ data class AppSettings(
     val serverBaseUrl: String = DEFAULT_SERVER_URL,
     val accountNumber16: String = "",
     val lastServerSyncMillis: Long = 0L,
-    val autoBackupEnabled: Boolean = false
+    val autoBackupEnabled: Boolean = false,
+
+    // In-App GitHub Release Auto-Updater
+    val autoCheckUpdates: Boolean = true,
+    val lastUpdateCheckMillis: Long = 0L,
+    val latestKnownVersion: String = "",
+    val latestReleaseUrl: String = "",
+    val latestReleaseApkUrl: String = "",
+    val latestReleaseNotes: String = ""
 ) {
+    val cachedChatGptModels: List<RemoteModelOption>
+        get() = parseModelList(cachedChatGptModelsJson)
+
+    val cachedGeminiModels: List<RemoteModelOption>
+        get() = parseModelList(cachedGeminiModelsJson)
+
+    val cachedGroqModels: List<RemoteModelOption>
+        get() = parseModelList(cachedGroqModelsJson)
+
+    val cachedCustomModels: List<RemoteModelOption>
+        get() = parseModelList(cachedCustomModelsJson)
+
     companion object {
         const val DEFAULT_SERVER_URL = "https://libresave.rehmthegreat.me"
-        val CHATGPT_MODELS = listOf(
-            "gpt-6-luna" to "Free & Paid",
-            "gpt-5.4-mini" to "Plus / Pro",
-            "gpt-5.4" to "Plus / Pro",
-            "o3" to "Plus / Pro"
+
+        private val legacyStaleChatGptIds = setOf(
+            "gpt-4o-mini",
+            "gpt-5.4-mini",
+            "gpt-5.4"
         )
+
+        fun cleanChatGptModelId(raw: String?): String {
+            val trimmed = raw?.trim().orEmpty()
+            return if (trimmed in legacyStaleChatGptIds) "" else trimmed
+        }
+
+        fun serializeModelList(models: List<RemoteModelOption>): String {
+            val arr = JSONArray()
+            models.forEach { m ->
+                arr.put(JSONObject().apply {
+                    put("id", m.id)
+                    put("displayName", m.displayName)
+                    put("description", m.description)
+                    put("isDefault", m.isDefault)
+                })
+            }
+            return arr.toString()
+        }
+
+        fun parseModelList(json: String): List<RemoteModelOption> {
+            if (json.isBlank() || json == "[]") return emptyList()
+            return runCatching {
+                val arr = JSONArray(json)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val id = o.optString("id", "").trim()
+                        if (id.isNotBlank()) {
+                            add(
+                                RemoteModelOption(
+                                    id = id,
+                                    displayName = o.optString("displayName", id).ifBlank { id },
+                                    description = o.optString("description", ""),
+                                    isDefault = o.optBoolean("isDefault", false)
+                                )
+                            )
+                        }
+                    }
+                }
+            }.getOrDefault(emptyList())
+        }
     }
 }
 
@@ -124,6 +200,11 @@ class AppSettingsRepository(private val context: Context) {
         val CUSTOM_API_KEY = stringPreferencesKey("custom_api_key")
         val CUSTOM_MODEL_ID = stringPreferencesKey("custom_model_id")
 
+        val CACHED_CHATGPT_MODELS = stringPreferencesKey("cached_chatgpt_models")
+        val CACHED_GEMINI_MODELS = stringPreferencesKey("cached_gemini_models")
+        val CACHED_GROQ_MODELS = stringPreferencesKey("cached_groq_models")
+        val CACHED_CUSTOM_MODELS = stringPreferencesKey("cached_custom_models")
+
         val ACTIVE_LOCAL_MODEL_ID = stringPreferencesKey("active_local_model_id")
         val LOCAL_CPU_THREADS = intPreferencesKey("local_cpu_threads")
         val LOCAL_IDLE_UNLOAD_SEC = intPreferencesKey("local_idle_unload_sec")
@@ -133,6 +214,13 @@ class AppSettingsRepository(private val context: Context) {
         val ACCOUNT_NUMBER_16 = stringPreferencesKey("account_number_16")
         val LAST_SERVER_SYNC = longPreferencesKey("last_server_sync")
         val AUTO_BACKUP_ENABLED = booleanPreferencesKey("auto_backup_enabled")
+
+        val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
+        val LAST_UPDATE_CHECK = longPreferencesKey("last_update_check")
+        val LATEST_KNOWN_VERSION = stringPreferencesKey("latest_known_version")
+        val LATEST_RELEASE_URL = stringPreferencesKey("latest_release_url")
+        val LATEST_RELEASE_APK_URL = stringPreferencesKey("latest_release_apk_url")
+        val LATEST_RELEASE_NOTES = stringPreferencesKey("latest_release_notes")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -142,12 +230,7 @@ class AppSettingsRepository(private val context: Context) {
         } else {
             storedLocalId
         }
-        val storedChatGptModel = prefs[Keys.CHATGPT_MODEL_ID]
-        val cleanChatGptModel = if (storedChatGptModel.isNullOrBlank() || storedChatGptModel == "gpt-4o-mini") {
-            "gpt-6-luna"
-        } else {
-            storedChatGptModel
-        }
+        val cleanChatGptModel = AppSettings.cleanChatGptModelId(prefs[Keys.CHATGPT_MODEL_ID])
 
         AppSettings(
             themeMode = prefs[Keys.THEME_MODE]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: ThemeMode.DARK,
@@ -164,9 +247,9 @@ class AppSettingsRepository(private val context: Context) {
 
             activeProvider = AiProviderType.fromStored(prefs[Keys.ACTIVE_PROVIDER]),
             geminiApiKey = prefs[Keys.GEMINI_API_KEY] ?: "",
-            geminiModelId = prefs[Keys.GEMINI_MODEL_ID] ?: "gemini-3.5-flash-lite",
+            geminiModelId = prefs[Keys.GEMINI_MODEL_ID] ?: "",
             groqApiKey = prefs[Keys.GROQ_API_KEY] ?: "",
-            groqModelId = prefs[Keys.GROQ_MODEL_ID] ?: "qwen3.8-27b",
+            groqModelId = prefs[Keys.GROQ_MODEL_ID] ?: "",
             chatGptAccessToken = prefs[Keys.CHATGPT_ACCESS_TOKEN] ?: "",
             chatGptRefreshToken = prefs[Keys.CHATGPT_REFRESH_TOKEN] ?: "",
             chatGptAccountId = prefs[Keys.CHATGPT_ACCOUNT_ID] ?: "",
@@ -175,7 +258,12 @@ class AppSettingsRepository(private val context: Context) {
             customProviderName = prefs[Keys.CUSTOM_PROVIDER_NAME] ?: "Custom OpenAI",
             customBaseUrl = prefs[Keys.CUSTOM_BASE_URL] ?: "https://openrouter.ai/api/v1",
             customApiKey = prefs[Keys.CUSTOM_API_KEY] ?: "",
-            customModelId = prefs[Keys.CUSTOM_MODEL_ID] ?: "qwen/qwen3-32b",
+            customModelId = prefs[Keys.CUSTOM_MODEL_ID] ?: "",
+
+            cachedChatGptModelsJson = prefs[Keys.CACHED_CHATGPT_MODELS] ?: "[]",
+            cachedGeminiModelsJson = prefs[Keys.CACHED_GEMINI_MODELS] ?: "[]",
+            cachedGroqModelsJson = prefs[Keys.CACHED_GROQ_MODELS] ?: "[]",
+            cachedCustomModelsJson = prefs[Keys.CACHED_CUSTOM_MODELS] ?: "[]",
 
             activeLocalModelId = cleanLocalId,
             localCpuThreads = (prefs[Keys.LOCAL_CPU_THREADS] ?: 4).coerceIn(2, 8),
@@ -186,7 +274,14 @@ class AppSettingsRepository(private val context: Context) {
             serverBaseUrl = AppSettings.DEFAULT_SERVER_URL,
             accountNumber16 = prefs[Keys.ACCOUNT_NUMBER_16] ?: "",
             lastServerSyncMillis = prefs[Keys.LAST_SERVER_SYNC] ?: 0L,
-            autoBackupEnabled = prefs[Keys.AUTO_BACKUP_ENABLED] ?: false
+            autoBackupEnabled = prefs[Keys.AUTO_BACKUP_ENABLED] ?: false,
+
+            autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
+            lastUpdateCheckMillis = prefs[Keys.LAST_UPDATE_CHECK] ?: 0L,
+            latestKnownVersion = prefs[Keys.LATEST_KNOWN_VERSION] ?: "",
+            latestReleaseUrl = prefs[Keys.LATEST_RELEASE_URL] ?: "",
+            latestReleaseApkUrl = prefs[Keys.LATEST_RELEASE_APK_URL] ?: "",
+            latestReleaseNotes = prefs[Keys.LATEST_RELEASE_NOTES] ?: ""
         )
     }
 
@@ -227,6 +322,11 @@ class AppSettingsRepository(private val context: Context) {
             prefs[Keys.CUSTOM_API_KEY] = s.customApiKey
             prefs[Keys.CUSTOM_MODEL_ID] = s.customModelId
 
+            prefs[Keys.CACHED_CHATGPT_MODELS] = s.cachedChatGptModelsJson
+            prefs[Keys.CACHED_GEMINI_MODELS] = s.cachedGeminiModelsJson
+            prefs[Keys.CACHED_GROQ_MODELS] = s.cachedGroqModelsJson
+            prefs[Keys.CACHED_CUSTOM_MODELS] = s.cachedCustomModelsJson
+
             prefs[Keys.ACTIVE_LOCAL_MODEL_ID] = s.activeLocalModelId
             prefs[Keys.LOCAL_CPU_THREADS] = s.localCpuThreads
             prefs[Keys.LOCAL_IDLE_UNLOAD_SEC] = s.localIdleUnloadSeconds
@@ -236,6 +336,13 @@ class AppSettingsRepository(private val context: Context) {
             prefs[Keys.ACCOUNT_NUMBER_16] = s.accountNumber16
             prefs[Keys.LAST_SERVER_SYNC] = s.lastServerSyncMillis
             prefs[Keys.AUTO_BACKUP_ENABLED] = s.autoBackupEnabled
+
+            prefs[Keys.AUTO_CHECK_UPDATES] = s.autoCheckUpdates
+            prefs[Keys.LAST_UPDATE_CHECK] = s.lastUpdateCheckMillis
+            prefs[Keys.LATEST_KNOWN_VERSION] = s.latestKnownVersion
+            prefs[Keys.LATEST_RELEASE_URL] = s.latestReleaseUrl
+            prefs[Keys.LATEST_RELEASE_APK_URL] = s.latestReleaseApkUrl
+            prefs[Keys.LATEST_RELEASE_NOTES] = s.latestReleaseNotes
         }
     }
 }

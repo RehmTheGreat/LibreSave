@@ -7,6 +7,7 @@ import androidx.room.PrimaryKey
 object TxType {
     const val EXPENSE = "EXPENSE"
     const val INCOME = "INCOME"
+    const val NON_EXPENSE = "NON_EXPENSE"
 }
 
 object TxSource {
@@ -34,6 +35,11 @@ object ModelDownloadStatus {
     const val DOWNLOADING = "DOWNLOADING"
     const val READY = "READY"
     const val ERROR = "ERROR"
+}
+
+object IgnoreMatchType {
+    const val SENDER = "SENDER"
+    const val KEYWORD = "KEYWORD"
 }
 
 @Entity(
@@ -77,10 +83,35 @@ data class MerchantRuleEntity(
     val normalizedPattern: String,
     val displayMerchant: String,
     val categoryId: String,
+    val targetTxType: String? = null,
     val explanation: String = "",
     val createdFrom: String = "MANUAL",
     val matchCount: Int = 1,
     val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "classification_memories",
+    indices = [Index(value = ["createdAt"])]
+)
+data class ClassificationMemoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val memoryText: String,
+    val createdFrom: String = "AGENT",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "ignored_alert_rules",
+    indices = [Index(value = ["normalizedPattern"], unique = true)]
+)
+data class IgnoredAlertRuleEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val normalizedPattern: String,
+    val displayLabel: String,
+    val matchType: String = IgnoreMatchType.SENDER,
+    val reason: String = "Blocked spam / promo",
+    val createdAt: Long = System.currentTimeMillis()
 )
 
 @Entity(
