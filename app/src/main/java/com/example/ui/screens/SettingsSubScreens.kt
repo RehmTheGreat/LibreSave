@@ -1,0 +1,465 @@
+package com.example.ui.screens
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Build
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import com.example.data.model.CategoryEntity
+import com.example.data.model.MerchantRuleEntity
+import com.example.data.model.TxType
+import com.example.data.prefs.AccentPalette
+import com.example.data.prefs.AppSettings
+import com.example.data.prefs.ThemeMode
+import com.example.data.sync.ServerBackupClient
+import com.example.ui.components.SectionCard
+import com.example.ui.components.incomeColor
+import com.example.ui.theme.MonoFontFamily
+import com.example.ui.viewmodel.LibreSaveViewModel
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun AppearanceSubScreen(
+    settings: AppSettings,
+    viewModel: LibreSaveViewModel
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            SectionCard {
+                Text("Theme", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(10.dp))
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    ThemeMode.entries.forEachIndexed { idx, mode ->
+                        SegmentedButton(
+                            selected = settings.themeMode == mode,
+                            onClick = { viewModel.setThemeMode(mode) },
+                            shape = SegmentedButtonDefaults.itemShape(idx, ThemeMode.entries.size),
+                            modifier = Modifier.testTag("theme_${mode.name.lowercase()}")
+                        ) { Text(mode.name.lowercase().replaceFirstChar { it.uppercase() }) }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    SettingsToggleRow(
+                        title = "Material You Dynamic Color",
+                        subtitle = "Match wallpaper colors",
+                        checked = settings.useDynamicColor,
+                        onCheckedChange = viewModel::setDynamicColor
+                    )
+                }
+                SettingsToggleRow(
+                    title = "AMOLED Pure Black",
+                    subtitle = "True #000000 in dark mode",
+                    checked = settings.amoledBlack,
+                    onCheckedChange = viewModel::setAmoledBlack
+                )
+                SettingsToggleRow(
+                    title = "Compact Ledger Rows",
+                    subtitle = "Show more entries per screen",
+                    checked = settings.compactMode,
+                    onCheckedChange = viewModel::setCompactMode
+                )
+            }
+        }
+
+        if (!settings.useDynamicColor || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            item {
+                SectionCard {
+                    Text("Accent Palette", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(8.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(AccentPalette.entries) { palette ->
+                            FilterChip(
+                                selected = settings.accentPalette == palette,
+                                onClick = { viewModel.setAccentPalette(palette) },
+                                label = { Text(palette.name.lowercase().replaceFirstChar { it.uppercase() }) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun AccountBackupSubScreen(
+    settings: AppSettings,
+    viewModel: LibreSaveViewModel
+) {
+    val context = LocalContext.current
+    var signIn16Input by remember { mutableStateOf("") }
+
+    val exportJsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri -> if (uri != null) viewModel.exportJsonToUri(uri) }
+
+    val exportCsvLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri -> if (uri != null) viewModel.exportCsvToUri(uri) }
+
+    val importJsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) viewModel.importJsonFromUri(uri) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            SectionCard {
+                Text("Cloud Account (Optional)", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(10.dp))
+
+                if (settings.accountNumber16.length == 16) {
+                    val formatted16 = ServerBackupClient.format16Digits(settings.accountNumber16)
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "16-DIGIT ACCOUNT",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = formatted16,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontFamily = MonoFontFamily,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                            IconButton(onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("LibreSave Account", settings.accountNumber16))
+                                Toast.makeText(context, "Copied account number", Toast.LENGTH_SHORT).show()
+                            }) {
+                                Icon(Icons.Filled.ContentCopy, contentDescription = "Copy account number")
+                            }
+                        }
+                    }
+
+                    if (settings.lastServerSyncMillis > 0L) {
+                        Spacer(Modifier.height(6.dp))
+                        val formatted = remember(settings.lastServerSyncMillis) {
+                            SimpleDateFormat("MMM dd, HH:mm", Locale.US).format(Date(settings.lastServerSyncMillis))
+                        }
+                        Text(
+                            text = "Last backup: $formatted",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = incomeColor()
+                        )
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = viewModel::pushServerBackup,
+                            modifier = Modifier.weight(1f).testTag("push_backup_btn")
+                        ) {
+                            Icon(Icons.Filled.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Back Up")
+                        }
+                        FilledTonalButton(
+                            onClick = viewModel::pullServerBackup,
+                            modifier = Modifier.weight(1f).testTag("pull_backup_btn")
+                        ) {
+                            Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Restore")
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    SettingsToggleRow(
+                        title = "Auto-Backup",
+                        subtitle = "Back up automatically after changes",
+                        checked = settings.autoBackupEnabled,
+                        onCheckedChange = { on -> viewModel.updateSettings { it.copy(autoBackupEnabled = on) } }
+                    )
+                    TextButton(onClick = viewModel::signOut16DigitAccount) {
+                        Text("Sign Out")
+                    }
+                } else {
+                    Button(
+                        onClick = viewModel::create16DigitServerAccount,
+                        modifier = Modifier.fillMaxWidth().testTag("create_16digit_btn")
+                    ) {
+                        Icon(Icons.Filled.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Sign Up · Generate 16-Digit Account")
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    OutlinedTextField(
+                        value = signIn16Input,
+                        onValueChange = { raw -> signIn16Input = raw.filter { it.isDigit() }.take(16) },
+                        label = { Text("16-Digit Account Number") },
+                        placeholder = { Text("1234567890123456") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("signin_16digit_input")
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    FilledTonalButton(
+                        onClick = { viewModel.signIn16DigitAccount(signIn16Input) },
+                        enabled = signIn16Input.length == 16,
+                        modifier = Modifier.fillMaxWidth().testTag("signin_16digit_btn")
+                    ) { Text("Sign In") }
+                }
+            }
+        }
+
+        item {
+            SectionCard {
+                Text("Local Export & Restore", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(
+                        onClick = { exportJsonLauncher.launch("libresave_backup.json") },
+                        modifier = Modifier.weight(1f).testTag("export_json_btn")
+                    ) {
+                        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("JSON")
+                    }
+                    FilledTonalButton(
+                        onClick = { exportCsvLauncher.launch("libresave_ledger.csv") },
+                        modifier = Modifier.weight(1f).testTag("export_csv_btn")
+                    ) {
+                        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("CSV")
+                    }
+                    OutlinedButton(
+                        onClick = { importJsonLauncher.launch(arrayOf("application/json", "*/*")) },
+                        modifier = Modifier.weight(1f).testTag("import_json_btn")
+                    ) {
+                        Icon(Icons.Filled.Upload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Import")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun BudgetCaptureSubScreen(
+    settings: AppSettings,
+    categories: List<CategoryEntity>,
+    rules: List<MerchantRuleEntity>,
+    viewModel: LibreSaveViewModel
+) {
+    val context = LocalContext.current
+    var capInput by remember(settings.monthlyCapMinor) {
+        mutableStateOf(String.format(Locale.US, "%.0f", settings.monthlyCapMinor / 100.0))
+    }
+    var newCategoryName by remember { mutableStateOf("") }
+    var newCategoryType by remember { mutableStateOf(TxType.EXPENSE) }
+    val currencyPresets = remember { listOf("$", "€", "£", "₹", "Rs", "AED", "¥") }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            SectionCard {
+                Text("Monthly Cap & Currency", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = capInput,
+                        onValueChange = { if (it.matches(Regex("^\\d*\\.?\\d{0,2}$"))) capInput = it },
+                        label = { Text("Monthly Cap (${settings.currencySymbol})") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = {
+                            capInput.toDoubleOrNull()?.takeIf { it > 0.0 }?.let {
+                                viewModel.setMonthlyCap(it)
+                                Toast.makeText(context, "Monthly cap updated", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    ) { Text("Save") }
+                }
+                Spacer(Modifier.height(12.dp))
+                Text("Currency", style = MaterialTheme.typography.labelLarge)
+                Spacer(Modifier.height(6.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(currencyPresets) { sym ->
+                        FilterChip(
+                            selected = settings.currencySymbol == sym,
+                            onClick = { viewModel.setCurrencySymbol(sym) },
+                            label = { Text(sym) }
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            SectionCard {
+                Text("Auto-Capture", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(6.dp))
+                SettingsToggleRow(
+                    title = "Bank App Notifications",
+                    checked = settings.autoCaptureNotifications,
+                    onCheckedChange = { on -> viewModel.updateSettings { it.copy(autoCaptureNotifications = on) } }
+                )
+                SettingsToggleRow(
+                    title = "Direct Bank SMS",
+                    checked = settings.autoCaptureSms,
+                    onCheckedChange = { on -> viewModel.updateSettings { it.copy(autoCaptureSms = on) } }
+                )
+            }
+        }
+
+        item {
+            SectionCard {
+                Text("Custom Categories (${categories.size})", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = newCategoryType == TxType.EXPENSE,
+                        onClick = { newCategoryType = TxType.EXPENSE },
+                        label = { Text("Expense") }
+                    )
+                    FilterChip(
+                        selected = newCategoryType == TxType.INCOME,
+                        onClick = { newCategoryType = TxType.INCOME },
+                        label = { Text("Income") }
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = newCategoryName,
+                        onValueChange = { newCategoryName = it },
+                        label = { Text("New category name") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            if (newCategoryName.isNotBlank()) {
+                                viewModel.addCustomCategory(newCategoryName, newCategoryType, 0xFF38BDF8L)
+                                newCategoryName = ""
+                            }
+                        },
+                        enabled = newCategoryName.isNotBlank()
+                    ) { Text("Add") }
+                }
+            }
+        }
+
+        if (rules.isNotEmpty()) {
+            item {
+                SectionCard {
+                    Text("Learned Merchant Rules (${rules.size})", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(6.dp))
+                    rules.take(20).forEach { rule ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("${rule.displayMerchant} → ${rule.categoryId}", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    text = rule.normalizedPattern,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            IconButton(onClick = { viewModel.deleteMerchantRule(rule.id) }) {
+                                Icon(Icons.Filled.Delete, contentDescription = "Delete rule", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

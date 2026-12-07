@@ -41,15 +41,14 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- OAuth 2.0 PKCE callback for Sign in with ChatGPT -->
+            <!-- Return-to-app deep link after browser Codex Auth completes -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
                     android:scheme="libresave"
-                    android:host="auth"
-                    android:pathPrefix="/openai/callback" />
+                    android:host="auth" />
             </intent-filter>
         </activity>
 

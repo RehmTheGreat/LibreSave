@@ -1,7 +1,6 @@
 package com.example.data.repository
 
 import com.example.data.local.LibreSaveDatabase
-import com.example.data.model.AlertStatus
 import com.example.data.model.CategoryEntity
 import com.example.data.model.ChatMessageEntity
 import com.example.data.model.LocalModelEntity
@@ -14,12 +13,12 @@ import com.example.data.model.TxSource
 import com.example.data.model.TxType
 import com.example.data.prefs.AccentPalette
 import com.example.data.prefs.AiProviderType
-import com.example.data.prefs.AppSettings
 import com.example.data.prefs.AppSettingsRepository
 import com.example.data.prefs.ThemeMode
 import kotlinx.coroutines.flow.Flow
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -41,9 +40,23 @@ class LedgerRepository(
         if (db.categoryDao().getAllOnce().isEmpty()) {
             db.categoryDao().upsertAll(LibreSaveDatabase.defaultCategories)
         }
+        // Cleanly migrate v1.0 MediaPipe/localhost presets to v0.1.1 native GGUF presets
+        // without touching user's transactions, categories, rules, or custom imported GGUFs.
         val existingModels = db.localModelDao().getAllOnce()
-        if (existingModels.isEmpty()) {
-            db.localModelDao().upsertAll(LibreSaveDatabase.defaultLocalModels)
+        existingModels.forEach { m ->
+            if (m.id in LibreSaveDatabase.legacyLocalModelIds) {
+                db.localModelDao().deleteById(m.id)
+            } else if (m.status == ModelDownloadStatus.DOWNLOADING) {
+                // Recover interrupted downloads across app restarts
+                db.localModelDao().updateDownloadState(m.id, ModelDownloadStatus.NOT_DOWNLOADED, 0, "", 0L)
+            } else if (m.status == ModelDownloadStatus.READY && (m.localFilePath.isBlank() || !File(m.localFilePath).exists())) {
+                db.localModelDao().updateDownloadState(m.id, ModelDownloadStatus.NOT_DOWNLOADED, 0, "", 0L)
+            }
+        }
+        val remainingIds = db.localModelDao().getAllOnce().map { it.id }.toSet()
+        val missingDefaults = LibreSaveDatabase.defaultLocalModels.filterNot { it.id in remainingIds }
+        if (missingDefaults.isNotEmpty()) {
+            db.localModelDao().upsertAll(missingDefaults)
         }
     }
 
@@ -169,11 +182,6 @@ class LedgerRepository(
         sizeBytes: Long
     ) = db.localModelDao().updateDownloadState(id, status, progress, filePath, sizeBytes)
 
-    /**
-     * Serializes the complete unencrypted LibreSave snapshot (transactions, categories,
-     * merchant rules, monthly spending cap, UI preferences, user BYOK API keys, ChatGPT OAuth tokens,
-     * and local model download choices) for local JSON export or 16-digit server backup.
-     */
     suspend fun exportFullBackupJson(): String {
         val settings = settingsRepo.getSettingsOnce()
         val transactions = db.transactionDao().getAllOnce()
@@ -182,7 +190,7 @@ class LedgerRepository(
         val localModels = db.localModelDao().getAllOnce()
 
         val root = JSONObject()
-        root.put("schemaVersion", 1)
+        root.put("schemaVersion", 2)
         root.put("app", "LibreSave")
         root.put("exportedAt", System.currentTimeMillis())
 
@@ -202,9 +210,9 @@ class LedgerRepository(
             put("geminiModelId", settings.geminiModelId)
             put("groqApiKey", settings.groqApiKey)
             put("groqModelId", settings.groqModelId)
-            put("chatGptClientId", settings.chatGptClientId)
             put("chatGptAccessToken", settings.chatGptAccessToken)
             put("chatGptRefreshToken", settings.chatGptRefreshToken)
+            put("chatGptAccountId", settings.chatGptAccountId)
             put("chatGptAccountLabel", settings.chatGptAccountLabel)
             put("chatGptModelId", settings.chatGptModelId)
             put("customProviderName", settings.customProviderName)
@@ -212,8 +220,8 @@ class LedgerRepository(
             put("customApiKey", settings.customApiKey)
             put("customModelId", settings.customModelId)
             put("activeLocalModelId", settings.activeLocalModelId)
-            put("localServerUrl", settings.localServerUrl)
-            put("localPreferGpu", settings.localPreferGpu)
+            put("localCpuThreads", settings.localCpuThreads)
+            put("localIdleUnloadSeconds", settings.localIdleUnloadSeconds)
             put("localMaxTokens", settings.localMaxTokens)
             put("localTemperature", settings.localTemperature.toDouble())
         }
@@ -273,7 +281,6 @@ class LedgerRepository(
                 put("runtimeType", m.runtimeType)
                 put("modelIdentifier", m.modelIdentifier)
                 put("downloadUrl", m.downloadUrl)
-                put("recommendedFlags", m.recommendedFlags)
                 put("notes", m.notes)
             })
         }
@@ -356,22 +363,21 @@ class LedgerRepository(
             for (i in 0 until modelsArr.length()) {
                 val o = modelsArr.getJSONObject(i)
                 val id = o.getString("id")
+                if (id in LibreSaveDatabase.legacyLocalModelIds) continue
                 val existing = db.localModelDao().getById(id)
-                val runtime = o.optString("runtimeType", LocalRuntimeType.LOCALHOST_GGUF)
                 db.localModelDao().upsert(
                     LocalModelEntity(
                         id = id,
                         displayName = o.getString("displayName"),
                         variantTag = o.optString("variantTag", "Uncensored"),
-                        quantization = o.optString("quantization", "Q4_K_M"),
-                        runtimeType = runtime,
+                        quantization = o.optString("quantization", "4-bit Q4_K_M"),
+                        runtimeType = LocalRuntimeType.NATIVE_GGUF,
                         modelIdentifier = o.optString("modelIdentifier", ""),
                         downloadUrl = o.optString("downloadUrl", ""),
                         localFilePath = existing?.localFilePath ?: "",
-                        status = existing?.status ?: if (runtime == LocalRuntimeType.LOCALHOST_GGUF) ModelDownloadStatus.READY else ModelDownloadStatus.NOT_DOWNLOADED,
+                        status = existing?.status ?: ModelDownloadStatus.NOT_DOWNLOADED,
                         progressPercent = existing?.progressPercent ?: 0,
                         fileSizeBytes = existing?.fileSizeBytes ?: 0L,
-                        recommendedFlags = o.optString("recommendedFlags", ""),
                         notes = o.optString("notes", "")
                     )
                 )
@@ -388,6 +394,12 @@ class LedgerRepository(
                 }
             }
             settingsRepo.update { current ->
+                val restoredLocalId = s.optString("activeLocalModelId", current.activeLocalModelId)
+                val safeLocalId = if (restoredLocalId in LibreSaveDatabase.legacyLocalModelIds) {
+                    LibreSaveDatabase.MODEL_LFM3_ID
+                } else {
+                    restoredLocalId
+                }
                 current.copy(
                     themeMode = runCatching { ThemeMode.valueOf(s.optString("themeMode", current.themeMode.name)) }.getOrDefault(current.themeMode),
                     useDynamicColor = s.optBoolean("useDynamicColor", current.useDynamicColor),
@@ -399,23 +411,23 @@ class LedgerRepository(
                     autoCaptureNotifications = s.optBoolean("autoCaptureNotifications", current.autoCaptureNotifications),
                     autoCaptureSms = s.optBoolean("autoCaptureSms", current.autoCaptureSms),
                     watchedPackages = if (watchedSet.isNotEmpty()) watchedSet else current.watchedPackages,
-                    activeProvider = runCatching { AiProviderType.valueOf(s.optString("activeProvider", current.activeProvider.name)) }.getOrDefault(current.activeProvider),
+                    activeProvider = AiProviderType.fromStored(s.optString("activeProvider", current.activeProvider.name)),
                     geminiApiKey = s.optString("geminiApiKey", current.geminiApiKey),
                     geminiModelId = s.optString("geminiModelId", current.geminiModelId),
                     groqApiKey = s.optString("groqApiKey", current.groqApiKey),
                     groqModelId = s.optString("groqModelId", current.groqModelId),
-                    chatGptClientId = s.optString("chatGptClientId", current.chatGptClientId),
                     chatGptAccessToken = s.optString("chatGptAccessToken", current.chatGptAccessToken),
                     chatGptRefreshToken = s.optString("chatGptRefreshToken", current.chatGptRefreshToken),
+                    chatGptAccountId = s.optString("chatGptAccountId", current.chatGptAccountId),
                     chatGptAccountLabel = s.optString("chatGptAccountLabel", current.chatGptAccountLabel),
-                    chatGptModelId = s.optString("chatGptModelId", current.chatGptModelId),
+                    chatGptModelId = s.optString("chatGptModelId", current.chatGptModelId).ifBlank { "gpt-6-luna" },
                     customProviderName = s.optString("customProviderName", current.customProviderName),
                     customBaseUrl = s.optString("customBaseUrl", current.customBaseUrl),
                     customApiKey = s.optString("customApiKey", current.customApiKey),
                     customModelId = s.optString("customModelId", current.customModelId),
-                    activeLocalModelId = s.optString("activeLocalModelId", current.activeLocalModelId),
-                    localServerUrl = s.optString("localServerUrl", current.localServerUrl),
-                    localPreferGpu = s.optBoolean("localPreferGpu", current.localPreferGpu),
+                    activeLocalModelId = safeLocalId,
+                    localCpuThreads = s.optInt("localCpuThreads", current.localCpuThreads).coerceIn(2, 8),
+                    localIdleUnloadSeconds = s.optInt("localIdleUnloadSeconds", current.localIdleUnloadSeconds).coerceIn(30, 300),
                     localMaxTokens = s.optInt("localMaxTokens", current.localMaxTokens),
                     localTemperature = s.optDouble("localTemperature", current.localTemperature.toDouble()).toFloat()
                 )
@@ -466,10 +478,6 @@ class LedgerRepository(
                 .take(48)
         }
 
-        /**
-         * Builds a deterministic deduplication hash so that an identical bank push notification
-         * and bank SMS arriving within the same 10-minute window collapse into a single transaction.
-         */
         fun buildDedupeHash(
             amountMinor: Long,
             type: String,

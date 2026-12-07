@@ -26,8 +26,7 @@ object AlertStatus {
 }
 
 object LocalRuntimeType {
-    const val MEDIAPIPE_TASK = "MEDIAPIPE_TASK"
-    const val LOCALHOST_GGUF = "LOCALHOST_GGUF"
+    const val NATIVE_GGUF = "NATIVE_GGUF"
 }
 
 object ModelDownloadStatus {
@@ -124,8 +123,8 @@ data class LocalModelEntity(
     val displayName: String,
     val variantTag: String,
     val quantization: String,
-    val runtimeType: String,
-    val modelIdentifier: String,
+    val runtimeType: String = LocalRuntimeType.NATIVE_GGUF,
+    val modelIdentifier: String, // HuggingFace repo id (e.g. AtomicChat/LFM3-1.7B-Uncensored-GGUF) or filename
     val downloadUrl: String = "",
     val localFilePath: String = "",
     val status: String = ModelDownloadStatus.NOT_DOWNLOADED,

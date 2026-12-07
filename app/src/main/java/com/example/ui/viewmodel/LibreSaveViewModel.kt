@@ -8,14 +8,13 @@ import androidx.lifecycle.viewModelScope
 import com.example.LibreSaveApplication
 import com.example.ai.AiChatTurn
 import com.example.ai.ClarificationGroup
+import com.example.ai.LocalEngineState
 import com.example.ai.ProposedAgentAction
 import com.example.capture.HistoricalSmsScanner
 import com.example.data.model.CategoryEntity
 import com.example.data.model.ChatMessageEntity
 import com.example.data.model.LocalModelEntity
-import com.example.data.model.LocalRuntimeType
 import com.example.data.model.MerchantRuleEntity
-import com.example.data.model.ModelDownloadStatus
 import com.example.data.model.RawAlertEntity
 import com.example.data.model.TransactionEntity
 import com.example.data.model.TxSource
@@ -28,17 +27,46 @@ import com.example.parser.StagedTransaction
 import com.example.parser.StatementParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToLong
+
+data class LedgerDayGroup(
+    val header: String,
+    val dayNetMinor: Long,
+    val items: List<TransactionEntity>
+)
+
+data class LedgerDerivedState(
+    val monthLabel: String = "",
+    val monthCount: Int = 0,
+    val dayGroups: List<LedgerDayGroup> = emptyList(),
+    val totalSpentMinor: Long = 0L,
+    val totalIncomeMinor: Long = 0L,
+    val netMinor: Long = 0L,
+    val capMinor: Long = 200_000L,
+    val capRatio: Float = 0f,
+    val remainingCapMinor: Long = 200_000L,
+    val daysLeftInMonth: Int = 30,
+    val dailySafeMinor: Long = 0L,
+    val reviewCount: Int = 0,
+    val topCategories: List<Pair<String, Long>> = emptyList(),
+    val categoryMap: Map<String, CategoryEntity> = emptyMap()
+)
 
 data class ImportWizardState(
     val isProcessing: Boolean = false,
@@ -94,12 +122,10 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     val localModels: StateFlow<List<LocalModelEntity>> = repository.localModelsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    private val nowCal = Calendar.getInstance()
-    private val _selectedYear = MutableStateFlow(nowCal.get(Calendar.YEAR))
-    val selectedYear: StateFlow<Int> = _selectedYear.asStateFlow()
+    val localEngineState: StateFlow<LocalEngineState> = localModelManager.engineState
 
-    private val _selectedMonth = MutableStateFlow(nowCal.get(Calendar.MONTH))
-    val selectedMonth: StateFlow<Int> = _selectedMonth.asStateFlow()
+    private val nowCal = Calendar.getInstance()
+    private val _selectedYearMonth = MutableStateFlow(nowCal.get(Calendar.YEAR) to nowCal.get(Calendar.MONTH))
 
     private val _selectedCategoryFilter = MutableStateFlow<String?>(null)
     val selectedCategoryFilter: StateFlow<String?> = _selectedCategoryFilter.asStateFlow()
@@ -116,17 +142,134 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     private val _syncState = MutableStateFlow(SyncBannerState())
     val syncState: StateFlow<SyncBannerState> = _syncState.asStateFlow()
 
-    fun activeModelBadge(s: AppSettings): String = aiRouter.activeModelBadge(s)
+    private val _codexLoginPending = MutableStateFlow(false)
+    val codexLoginPending: StateFlow<Boolean> = _codexLoginPending.asStateFlow()
+
+    private var codexLoginJob: Job? = null
+
+    /**
+     * Off-main-thread precomputed ledger state so scrolling stays locked at 60/120fps.
+     */
+    val ledgerState: StateFlow<LedgerDerivedState> = combine(
+        transactions,
+        categories,
+        settings,
+        _selectedYearMonth,
+        combine(_selectedCategoryFilter, _searchQuery) { cat, query -> cat to query }
+    ) { allTxs, cats, s, ym, filterPair ->
+        val (year, month) = ym
+        val (catFilter, query) = filterPair
+        val catMap = cats.associateBy { it.id }
+
+        val cal = Calendar.getInstance()
+        val nowYear = cal.get(Calendar.YEAR)
+        val nowMonth = cal.get(Calendar.MONTH)
+        val nowDay = cal.get(Calendar.DAY_OF_MONTH)
+
+        val monthTxs = ArrayList<TransactionEntity>(allTxs.size.coerceAtMost(64))
+        var totalSpent = 0L
+        var totalIncome = 0L
+        var reviewCount = 0
+        val catSpend = HashMap<String, Long>()
+
+        for (tx in allTxs) {
+            cal.timeInMillis = tx.timestampMillis
+            if (cal.get(Calendar.YEAR) == year && cal.get(Calendar.MONTH) == month) {
+                monthTxs.add(tx)
+                if (tx.type == TxType.EXPENSE) {
+                    totalSpent += tx.amountMinor
+                    catSpend[tx.categoryId] = (catSpend[tx.categoryId] ?: 0L) + tx.amountMinor
+                } else {
+                    totalIncome += tx.amountMinor
+                }
+                if (tx.needsReview) reviewCount++
+            }
+        }
+
+        val filtered = if (catFilter == null && query.isBlank()) {
+            monthTxs
+        } else {
+            monthTxs.filter { tx ->
+                val matchesCat = when (catFilter) {
+                    null -> true
+                    "__REVIEW__" -> tx.needsReview
+                    else -> tx.categoryId == catFilter
+                }
+                val matchesQuery = query.isBlank() ||
+                    tx.merchant.contains(query, ignoreCase = true) ||
+                    tx.note.contains(query, ignoreCase = true) ||
+                    tx.rawDescription.contains(query, ignoreCase = true)
+                matchesCat && matchesQuery
+            }
+        }
+
+        val dayFmt = SimpleDateFormat("EEE, MMM dd", Locale.US)
+        val groupedMap = LinkedHashMap<String, MutableList<TransactionEntity>>()
+        for (tx in filtered) {
+            val key = dayFmt.format(Date(tx.timestampMillis))
+            groupedMap.getOrPut(key) { ArrayList() }.add(tx)
+        }
+        val dayGroups = groupedMap.map { (header, items) ->
+            var dayNet = 0L
+            for (item in items) {
+                dayNet += if (item.type == TxType.INCOME) item.amountMinor else -item.amountMinor
+            }
+            LedgerDayGroup(header = header, dayNetMinor = dayNet, items = items)
+        }
+
+        cal.set(Calendar.YEAR, year)
+        cal.set(Calendar.MONTH, month)
+        cal.set(Calendar.DAY_OF_MONTH, 1)
+        val monthLabel = SimpleDateFormat("MMMM yyyy", Locale.US).format(cal.time)
+        val maxDay = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
+        val daysLeft = if (nowYear == year && nowMonth == month) {
+            (maxDay - nowDay + 1).coerceAtLeast(1)
+        } else {
+            maxDay
+        }
+
+        val capMinor = s.monthlyCapMinor.coerceAtLeast(100L)
+        val remainingCap = capMinor - totalSpent
+        val dailySafe = (remainingCap / daysLeft).coerceAtLeast(0L)
+        val topCats = catSpend.entries
+            .sortedByDescending { it.value }
+            .take(4)
+            .map { it.key to it.value }
+
+        LedgerDerivedState(
+            monthLabel = monthLabel,
+            monthCount = monthTxs.size,
+            dayGroups = dayGroups,
+            totalSpentMinor = totalSpent,
+            totalIncomeMinor = totalIncome,
+            netMinor = totalIncome - totalSpent,
+            capMinor = capMinor,
+            capRatio = totalSpent.toFloat() / capMinor.toFloat(),
+            remainingCapMinor = remainingCap,
+            daysLeftInMonth = daysLeft,
+            dailySafeMinor = dailySafe,
+            reviewCount = reviewCount,
+            topCategories = topCats,
+            categoryMap = catMap
+        )
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LedgerDerivedState())
+
+    fun activeModelBadge(s: AppSettings, models: List<LocalModelEntity> = localModels.value): String {
+        val localName = models.firstOrNull { it.id == s.activeLocalModelId }?.displayName
+        return aiRouter.activeModelBadge(s, localName)
+    }
 
     fun shiftMonth(delta: Int) {
+        val (y, m) = _selectedYearMonth.value
         val cal = Calendar.getInstance().apply {
-            set(Calendar.YEAR, _selectedYear.value)
-            set(Calendar.MONTH, _selectedMonth.value)
+            set(Calendar.YEAR, y)
+            set(Calendar.MONTH, m)
             set(Calendar.DAY_OF_MONTH, 1)
             add(Calendar.MONTH, delta)
         }
-        _selectedYear.value = cal.get(Calendar.YEAR)
-        _selectedMonth.value = cal.get(Calendar.MONTH)
+        _selectedYearMonth.value = cal.get(Calendar.YEAR) to cal.get(Calendar.MONTH)
     }
 
     fun setCategoryFilter(categoryId: String?) {
@@ -139,6 +282,21 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun clearSyncBanner() {
         _syncState.value = SyncBannerState()
+    }
+
+    /**
+     * Battery-saving lifecycle hooks: unload native GGUF model whenever leaving Agent or backgrounding app.
+     */
+    fun onTabChanged(selectedTab: Int) {
+        if (selectedTab != 2 && !_agentState.value.isStreaming) {
+            localModelManager.unloadNow()
+        }
+    }
+
+    fun onAppBackgrounded() {
+        if (!_agentState.value.isStreaming) {
+            localModelManager.unloadNow()
+        }
     }
 
     // --- Manual Transaction CRUD ---
@@ -243,7 +401,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                     )
                     aiExtracted.getOrElse { err ->
                         _importState.value = ImportWizardState(
-                            errorText = "PDF had no plain-text table and AI extraction failed: ${err.localizedMessage}. Configure an AI key or on-device model in Settings."
+                            errorText = "PDF extraction failed: ${err.localizedMessage}"
                         )
                         return@onSuccess
                     }
@@ -260,13 +418,13 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     private suspend fun runAiClassificationOnStaged(rows: List<StagedTransaction>) {
         _importState.value = ImportWizardState(
             isProcessing = true,
-            statusText = "Running AI classifier & grouping ambiguous merchants (${rows.size} rows)..."
+            statusText = "Classifying ${rows.size} rows..."
         )
         val s = settingsRepo.getSettingsOnce()
         val (classified, questions) = agentEngine.classifyStatementRowsWithAi(rows, s)
         _importState.value = ImportWizardState(
             isProcessing = false,
-            statusText = "Ready to review ${classified.size} transactions (${questions.size} group${if (questions.size == 1) "" else "s"} need your input)",
+            statusText = "${classified.size} rows ready (${questions.size} group${if (questions.size == 1) "" else "s"} to clarify)",
             stagedRows = classified,
             clarificationQueue = questions
         )
@@ -302,7 +460,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                 state.copy(
                     stagedRows = updatedRows,
                     clarificationQueue = remainingQ,
-                    statusText = "Saved permanent rule for \"$cleanMerchant\" (${group.count} rows updated)"
+                    statusText = "Saved rule for \"$cleanMerchant\""
                 )
             }
         }
@@ -335,7 +493,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                 if (id > 0L) inserted++ else skipped++
             }
             _importState.value = ImportWizardState(
-                lastCommitSummary = "Imported $inserted transaction(s) into your ledger ($skipped duplicate(s) skipped)."
+                lastCommitSummary = "Imported $inserted transaction(s) ($skipped duplicate(s) skipped)."
             )
             maybeAutoBackup()
         }
@@ -363,7 +521,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun scanHistoricalSms(daysBack: Int = 60) {
         viewModelScope.launch {
-            _syncState.value = SyncBannerState(isBusy = true, message = "Scanning past $daysBack days of bank SMS...")
+            _syncState.value = SyncBannerState(isBusy = true, message = "Scanning past $daysBack days of SMS...")
             val res = HistoricalSmsScanner.scanInbox(app, alertIngestion, daysBack)
             res.onSuccess { sum ->
                 _syncState.value = SyncBannerState(
@@ -433,7 +591,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
             } catch (e: Exception) {
                 _agentState.value = AgentUiState(
                     isStreaming = false,
-                    errorMessage = e.localizedMessage ?: "AI request failed. Check your active provider in Settings."
+                    errorMessage = e.localizedMessage ?: "AI request failed. Check your provider in Settings."
                 )
             }
         }
@@ -472,7 +630,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch { repository.clearChat() }
     }
 
-    // --- Settings, Providers, ChatGPT OAuth & On-Device Local Models ---
+    // --- Settings, Providers, 1-Tap Codex Auth & Native Local Models ---
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         viewModelScope.launch { settingsRepo.update(transform) }
@@ -483,15 +641,16 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     fun setAmoledBlack(enabled: Boolean) = updateSettings { it.copy(amoledBlack = enabled) }
     fun setAccentPalette(palette: AccentPalette) = updateSettings { it.copy(accentPalette = palette) }
     fun setCompactMode(enabled: Boolean) = updateSettings { it.copy(compactMode = enabled) }
+
     fun setMonthlyCap(capMajor: Double) {
         if (capMajor <= 0.0) return
         updateSettings { it.copy(monthlyCapMinor = (capMajor * 100.0).roundToLong()) }
     }
+
     fun setCurrencySymbol(symbol: String) {
         if (symbol.isBlank()) return
         updateSettings { it.copy(currencySymbol = symbol.trim().take(4)) }
     }
-    fun setActiveProvider(provider: AiProviderType) = updateSettings { it.copy(activeProvider = provider) }
 
     fun toggleWatchedPackage(pkg: String) {
         updateSettings { s ->
@@ -501,66 +660,101 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun startChatGptOAuth(clientId: String, onLaunchIntent: (Intent) -> Unit) {
-        viewModelScope.launch {
-            val res = chatGptOAuth.buildAuthorizationIntent(clientId)
-            res.onSuccess { intent -> onLaunchIntent(intent) }
-                .onFailure { err ->
-                    _syncState.value = SyncBannerState(message = err.localizedMessage ?: "OAuth launch failed", isError = true)
+    fun loginWithChatGpt(onLaunchBrowser: (Intent) -> Unit) {
+        codexLoginJob?.cancel()
+        codexLoginJob = viewModelScope.launch {
+            _codexLoginPending.value = true
+            val res = chatGptOAuth.loginWithCodex(onLaunchBrowser)
+            _codexLoginPending.value = false
+            res.onSuccess { tok ->
+                _syncState.value = SyncBannerState(message = "Signed in to ChatGPT (${tok.accountLabel})")
+            }.onFailure { err ->
+                if (err !is CancellationException) {
+                    _syncState.value = SyncBannerState(
+                        message = err.localizedMessage ?: "ChatGPT sign-in failed",
+                        isError = true
+                    )
                 }
+            }
         }
     }
 
-    fun handleChatGptCallback(uri: Uri) {
-        viewModelScope.launch {
-            _syncState.value = SyncBannerState(isBusy = true, message = "Completing Sign in with ChatGPT...")
-            val res = chatGptOAuth.handleCallbackUri(uri)
-            res.onSuccess { tok ->
-                _syncState.value = SyncBannerState(message = "Signed in with ChatGPT (${tok.accountLabel})")
-            }.onFailure { err ->
-                _syncState.value = SyncBannerState(message = err.localizedMessage ?: "ChatGPT sign-in failed", isError = true)
-            }
-        }
+    fun cancelChatGptLogin() {
+        chatGptOAuth.cancelPendingLogin()
+        codexLoginJob?.cancel()
+        _codexLoginPending.value = false
     }
 
     fun disconnectChatGpt() {
         updateSettings {
-            it.copy(chatGptAccessToken = "", chatGptRefreshToken = "", chatGptAccountLabel = "")
+            it.copy(
+                chatGptAccessToken = "",
+                chatGptRefreshToken = "",
+                chatGptAccountId = "",
+                chatGptAccountLabel = ""
+            )
+        }
+        _syncState.value = SyncBannerState(message = "Signed out of ChatGPT")
+    }
+
+    fun selectModelFromPicker(provider: AiProviderType, localModelId: String? = null, chatGptModelId: String? = null) {
+        updateSettings { s ->
+            s.copy(
+                activeProvider = provider,
+                activeLocalModelId = localModelId ?: s.activeLocalModelId,
+                chatGptModelId = chatGptModelId ?: s.chatGptModelId
+            )
+        }
+        if (provider != AiProviderType.LOCAL_GGUF) {
+            localModelManager.unloadNow()
         }
     }
 
-    fun downloadLocalModel(model: LocalModelEntity, url: String) {
+    fun downloadLocalModel(model: LocalModelEntity) {
         viewModelScope.launch {
-            _syncState.value = SyncBannerState(isBusy = true, message = "Downloading ${model.displayName}...")
-            val res = localModelManager.downloadModelFromUrl(model, url)
+            val res = localModelManager.downloadPresetModel(model)
             res.onSuccess { file ->
                 updateSettings {
                     it.copy(
                         activeLocalModelId = model.id,
-                        activeProvider = AiProviderType.LOCAL_MEDIAPIPE
+                        activeProvider = AiProviderType.LOCAL_GGUF
                     )
                 }
-                _syncState.value = SyncBannerState(message = "Downloaded ${model.displayName} (${file.length() / (1024 * 1024)} MB)")
+                _syncState.value = SyncBannerState(
+                    message = "${model.displayName} ready (${file.length() / (1024 * 1024)} MB)"
+                )
             }.onFailure { err ->
-                _syncState.value = SyncBannerState(message = err.localizedMessage ?: "Download failed", isError = true)
+                if (err !is CancellationException) {
+                    _syncState.value = SyncBannerState(
+                        message = err.localizedMessage ?: "Download failed",
+                        isError = true
+                    )
+                }
             }
         }
     }
 
-    fun importLocalModelFromUri(model: LocalModelEntity, uri: Uri) {
+    fun cancelLocalModelDownload(modelId: String) {
+        localModelManager.cancelDownload(modelId)
+    }
+
+    fun importGgufFromUri(uri: Uri) {
         viewModelScope.launch {
-            _syncState.value = SyncBannerState(isBusy = true, message = "Importing ${model.displayName}...")
-            val res = localModelManager.importLocalModelFile(model, uri)
-            res.onSuccess { file ->
+            _syncState.value = SyncBannerState(isBusy = true, message = "Importing .gguf model...")
+            val res = localModelManager.importGgufFile(uri)
+            res.onSuccess { entity ->
                 updateSettings {
                     it.copy(
-                        activeLocalModelId = model.id,
-                        activeProvider = AiProviderType.LOCAL_MEDIAPIPE
+                        activeLocalModelId = entity.id,
+                        activeProvider = AiProviderType.LOCAL_GGUF
                     )
                 }
-                _syncState.value = SyncBannerState(message = "Imported ${model.displayName} (${file.length() / (1024 * 1024)} MB)")
+                _syncState.value = SyncBannerState(message = "Imported ${entity.displayName}")
             }.onFailure { err ->
-                _syncState.value = SyncBannerState(message = err.localizedMessage ?: "Import failed", isError = true)
+                _syncState.value = SyncBannerState(
+                    message = err.localizedMessage ?: "Import failed",
+                    isError = true
+                )
             }
         }
     }
@@ -568,74 +762,36 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     fun deleteLocalModelFile(model: LocalModelEntity) {
         viewModelScope.launch {
             localModelManager.deleteDownloadedFile(model)
-            _syncState.value = SyncBannerState(message = "Removed local model file for ${model.displayName}")
+            _syncState.value = SyncBannerState(message = "Deleted ${model.displayName}")
         }
     }
 
-    fun addCustomLocalModel(
-        displayName: String,
-        modelIdentifier: String,
-        runtimeType: String,
-        downloadUrl: String
-    ) {
-        if (displayName.isBlank()) return
-        viewModelScope.launch {
-            val id = "custom_${System.currentTimeMillis()}"
-            repository.upsertLocalModel(
-                LocalModelEntity(
-                    id = id,
-                    displayName = displayName.trim(),
-                    variantTag = "Custom Uncensored / Local",
-                    quantization = "4-bit",
-                    runtimeType = runtimeType,
-                    modelIdentifier = modelIdentifier.trim().ifBlank { displayName.trim() },
-                    downloadUrl = downloadUrl.trim(),
-                    status = if (runtimeType == LocalRuntimeType.LOCALHOST_GGUF) ModelDownloadStatus.READY else ModelDownloadStatus.NOT_DOWNLOADED
-                )
-            )
-            _syncState.value = SyncBannerState(message = "Added local model preset: $displayName")
-        }
-    }
+    // --- 16-Digit Account Cloud Backup (auto-connected to libresave.rehmthegreat.me) ---
 
-    // --- 16-Digit Account Self-Hosted Server Backup & Local JSON/CSV ---
-
-    fun testBackupServer(url: String) {
+    fun create16DigitServerAccount() {
         viewModelScope.launch {
-            updateSettings { it.copy(serverBaseUrl = url.trim()) }
-            _syncState.value = SyncBannerState(isBusy = true, message = "Checking LibreSave server...")
-            serverClient.checkHealth(url).onSuccess { ok ->
-                _syncState.value = SyncBannerState(message = ok)
+            _syncState.value = SyncBannerState(isBusy = true, message = "Creating 16-digit account...")
+            serverClient.createAccount(AppSettings.DEFAULT_SERVER_URL).onSuccess { account16 ->
+                settingsRepo.update { it.copy(accountNumber16 = account16) }
+                _syncState.value = SyncBannerState(message = "Account created — copy and save your 16-digit number.")
             }.onFailure { err ->
-                _syncState.value = SyncBannerState(message = err.localizedMessage ?: "Server unreachable", isError = true)
+                _syncState.value = SyncBannerState(message = err.localizedMessage ?: "Sign-up failed", isError = true)
             }
         }
     }
 
-    fun create16DigitServerAccount(url: String) {
+    fun signIn16DigitAccount(account16: String) {
         viewModelScope.launch {
-            _syncState.value = SyncBannerState(isBusy = true, message = "Creating 16-digit account on server...")
-            serverClient.createAccount(url).onSuccess { account16 ->
-                settingsRepo.update { it.copy(serverBaseUrl = url.trim(), accountNumber16 = account16) }
-                _syncState.value = SyncBannerState(message = "Created 16-digit account! Save it safely.")
-            }.onFailure { err ->
-                _syncState.value = SyncBannerState(message = err.localizedMessage ?: "Account creation failed", isError = true)
-            }
-        }
-    }
-
-    fun signIn16DigitAccount(url: String, account16: String) {
-        viewModelScope.launch {
-            _syncState.value = SyncBannerState(isBusy = true, message = "Verifying 16-digit account...")
-            serverClient.verifyAccount(url, account16).onSuccess { info ->
+            _syncState.value = SyncBannerState(isBusy = true, message = "Signing in...")
+            serverClient.verifyAccount(AppSettings.DEFAULT_SERVER_URL, account16).onSuccess { info ->
                 settingsRepo.update {
                     it.copy(
-                        serverBaseUrl = url.trim(),
                         accountNumber16 = info.accountNumber16,
                         lastServerSyncMillis = info.lastBackupAt ?: it.lastServerSyncMillis
                     )
                 }
                 _syncState.value = SyncBannerState(
-                    message = if (info.lastBackupAt != null) "Signed in! Server backup found — tap Restore to pull." else "Signed in! Ready to back up."
+                    message = if (info.lastBackupAt != null) "Signed in. Backup available to restore." else "Signed in."
                 )
             }.onFailure { err ->
                 _syncState.value = SyncBannerState(message = err.localizedMessage ?: "Sign-in failed", isError = true)
@@ -646,15 +802,15 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     fun pushServerBackup() {
         viewModelScope.launch {
             val s = settingsRepo.getSettingsOnce()
-            if (s.serverBaseUrl.isBlank() || s.accountNumber16.length != 16) {
-                _syncState.value = SyncBannerState(message = "Configure server URL and 16-digit account first.", isError = true)
+            if (s.accountNumber16.length != 16) {
+                _syncState.value = SyncBannerState(message = "Sign in or create an account first.", isError = true)
                 return@launch
             }
-            _syncState.value = SyncBannerState(isBusy = true, message = "Uploading full backup to your server...")
+            _syncState.value = SyncBannerState(isBusy = true, message = "Backing up...")
             val json = repository.exportFullBackupJson()
-            serverClient.pushBackup(s.serverBaseUrl, s.accountNumber16, json).onSuccess { updatedAt ->
+            serverClient.pushBackup(AppSettings.DEFAULT_SERVER_URL, s.accountNumber16, json).onSuccess { updatedAt ->
                 settingsRepo.update { it.copy(lastServerSyncMillis = updatedAt) }
-                _syncState.value = SyncBannerState(message = "Server backup complete (ledger, keys & model settings saved).")
+                _syncState.value = SyncBannerState(message = "Backup complete.")
             }.onFailure { err ->
                 _syncState.value = SyncBannerState(message = err.localizedMessage ?: "Backup failed", isError = true)
             }
@@ -664,16 +820,16 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     fun pullServerBackup() {
         viewModelScope.launch {
             val s = settingsRepo.getSettingsOnce()
-            if (s.serverBaseUrl.isBlank() || s.accountNumber16.length != 16) {
-                _syncState.value = SyncBannerState(message = "Enter server URL and 16-digit account first.", isError = true)
+            if (s.accountNumber16.length != 16) {
+                _syncState.value = SyncBannerState(message = "Sign in first.", isError = true)
                 return@launch
             }
-            _syncState.value = SyncBannerState(isBusy = true, message = "Downloading backup from your server...")
-            serverClient.pullBackup(s.serverBaseUrl, s.accountNumber16).onSuccess { json ->
+            _syncState.value = SyncBannerState(isBusy = true, message = "Restoring backup...")
+            serverClient.pullBackup(AppSettings.DEFAULT_SERVER_URL, s.accountNumber16).onSuccess { json ->
                 val summary = repository.importFullBackupJson(json)
                 settingsRepo.update { it.copy(lastServerSyncMillis = System.currentTimeMillis()) }
                 _syncState.value = SyncBannerState(
-                    message = "Restored ${summary.transactionsImported} new transactions, ${summary.rulesRestored} rules & API settings."
+                    message = "Restored ${summary.transactionsImported} transactions & ${summary.rulesRestored} rules."
                 )
             }.onFailure { err ->
                 _syncState.value = SyncBannerState(message = err.localizedMessage ?: "Restore failed", isError = true)
@@ -683,14 +839,15 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun signOut16DigitAccount() {
         updateSettings { it.copy(accountNumber16 = "", autoBackupEnabled = false) }
+        _syncState.value = SyncBannerState(message = "Signed out.")
     }
 
     private suspend fun maybeAutoBackup() {
         val s = settingsRepo.getSettingsOnce()
-        if (s.autoBackupEnabled && s.serverBaseUrl.isNotBlank() && s.accountNumber16.length == 16) {
+        if (s.autoBackupEnabled && s.accountNumber16.length == 16) {
             runCatching {
                 val json = repository.exportFullBackupJson()
-                serverClient.pushBackup(s.serverBaseUrl, s.accountNumber16, json).onSuccess { ts ->
+                serverClient.pushBackup(AppSettings.DEFAULT_SERVER_URL, s.accountNumber16, json).onSuccess { ts ->
                     settingsRepo.update { it.copy(lastServerSyncMillis = ts) }
                 }
             }
@@ -703,10 +860,10 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                 val json = repository.exportFullBackupJson()
                 withContext(Dispatchers.IO) {
                     app.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray()) }
-                        ?: error("Could not open file for writing.")
+                        ?: error("Could not open file.")
                 }
             }.onSuccess {
-                _syncState.value = SyncBannerState(message = "Exported full JSON backup.")
+                _syncState.value = SyncBannerState(message = "Exported JSON backup.")
             }.onFailure { err ->
                 _syncState.value = SyncBannerState(message = err.localizedMessage ?: "JSON export failed", isError = true)
             }
@@ -719,10 +876,10 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                 val csv = repository.exportTransactionsCsv()
                 withContext(Dispatchers.IO) {
                     app.contentResolver.openOutputStream(uri)?.use { it.write(csv.toByteArray()) }
-                        ?: error("Could not open CSV file for writing.")
+                        ?: error("Could not open CSV file.")
                 }
             }.onSuccess {
-                _syncState.value = SyncBannerState(message = "Exported ledger CSV.")
+                _syncState.value = SyncBannerState(message = "Exported CSV.")
             }.onFailure { err ->
                 _syncState.value = SyncBannerState(message = err.localizedMessage ?: "CSV export failed", isError = true)
             }
@@ -739,7 +896,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                 repository.importFullBackupJson(text)
             }.onSuccess { sum ->
                 _syncState.value = SyncBannerState(
-                    message = "Imported ${sum.transactionsImported} transaction(s) & ${sum.rulesRestored} merchant rule(s)."
+                    message = "Imported ${sum.transactionsImported} transactions & ${sum.rulesRestored} rules."
                 )
             }.onFailure { err ->
                 _syncState.value = SyncBannerState(message = err.localizedMessage ?: "JSON import failed", isError = true)
@@ -749,6 +906,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
 
     override fun onCleared() {
         super.onCleared()
+        chatGptOAuth.cancelPendingLogin()
         localModelManager.closeEngine()
     }
 }

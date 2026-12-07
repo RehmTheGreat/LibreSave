@@ -1,4 +1,4 @@
-name: Build LibreSave APK
+name: Build LibreSave APK & Sync Server
 
 on:
   push:
@@ -6,15 +6,35 @@ on:
   workflow_dispatch:
 
 jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      server_changed: ${{ steps.filter.outputs.server_changed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Detect server file changes
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "server_changed=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only HEAD~1 HEAD 2>/dev/null | grep -q '^server/'; then
+            echo "server_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "server_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build-apk:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
@@ -24,7 +44,11 @@ jobs:
         with:
           gradle-version: 9.3.1
 
-      - name: Generate CI debug keystore
+      - name: Prepare signing keystores
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -v \
@@ -38,12 +62,73 @@ jobs:
               -dname "CN=LibreSave Debug,O=LibreSave,C=US"
           fi
 
-      - name: Build Debug APK
-        run: gradle :app:assembleDebug --no-daemon
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > app/my-upload-key.jks
+            echo "KEYSTORE_PATH=my-upload-key.jks" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            echo "KEYSTORE_BASE64 secret not set — generating free self-signed release keystore."
+            keytool -genkeypair -v \
+              -keystore app/my-upload-key.jks \
+              -storepass libresave-release \
+              -alias upload \
+              -keypass libresave-release \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=LibreSave,O=LibreSave,C=US"
+            echo "KEYSTORE_PATH=my-upload-key.jks" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=libresave-release" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=libresave-release" >> "$GITHUB_ENV"
+          fi
 
-      - name: Upload LibreSave APK Artifact
+      - name: Build R8-Optimized Release APK
+        run: gradle :app:assembleRelease --no-daemon
+
+      - name: Upload Optimized LibreSave APK
         uses: actions/upload-artifact@v4
         with:
-          name: LibreSave-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: LibreSave-v0.1.1-apk
+          path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
+
+  deploy-server:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.server_changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sync server to a1 when SSH secret is configured
+        env:
+          A1_SSH_HOST: ${{ secrets.A1_SSH_HOST }}
+          A1_SSH_USER: ${{ secrets.A1_SSH_USER }}
+          A1_SSH_KEY: ${{ secrets.A1_SSH_KEY }}
+          A1_SSH_PORT: ${{ secrets.A1_SSH_PORT }}
+        run: |
+          if [ -z "$A1_SSH_KEY" ] || [ -z "$A1_SSH_HOST" ] || [ -z "$A1_SSH_USER" ]; then
+            echo "Skipping server deploy: add A1_SSH_HOST, A1_SSH_USER, and A1_SSH_KEY in GitHub repo secrets to enable automatic a1 sync."
+            exit 0
+          fi
+
+          PORT="${A1_SSH_PORT:-22}"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$A1_SSH_KEY" > ~/.ssh/a1_deploy_key
+          chmod 600 ~/.ssh/a1_deploy_key
+
+          scp -i ~/.ssh/a1_deploy_key -P "$PORT" -o StrictHostKeyChecking=accept-new \
+            server/libresave_server.py "${A1_SSH_USER}@${A1_SSH_HOST}:/tmp/libresave_server.py"
+
+          ssh -i ~/.ssh/a1_deploy_key -p "$PORT" -o StrictHostKeyChecking=accept-new \
+            "${A1_SSH_USER}@${A1_SSH_HOST}" \
+            "sudo install -m 644 -o libresave -g libresave /tmp/libresave_server.py /opt/libresave/libresave_server.py && rm -f /tmp/libresave_server.py && sudo systemctl restart libresave.service && sleep 1 && sudo systemctl is-active --quiet libresave.service"
+
+          curl -fsS --max-time 10 https://libresave.rehmthegreat.me/health
+          echo ""
+          echo "Server deployed and healthy!"
+
+      - name: Clean up SSH key
+        if: always()
+        run: rm -f ~/.ssh/a1_deploy_key

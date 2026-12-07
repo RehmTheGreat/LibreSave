@@ -11,10 +11,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
@@ -45,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -69,7 +72,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        handleOAuthIntent(intent)
 
         setContent {
             val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -87,14 +89,11 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleOAuthIntent(intent)
     }
 
-    private fun handleOAuthIntent(intent: Intent?) {
-        val data = intent?.data ?: return
-        if (data.scheme == "libresave" && data.host == "auth") {
-            viewModel.handleChatGptCallback(data)
-        }
+    override fun onStop() {
+        super.onStop()
+        viewModel.onAppBackgrounded()
     }
 }
 
@@ -113,7 +112,10 @@ private fun LibreSaveRoot(viewModel: LibreSaveViewModel) {
     val syncState by viewModel.syncState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    // Support back button returning to Home Ledger tab from secondary tabs
+    LaunchedEffect(selectedTab) {
+        viewModel.onTabChanged(selectedTab)
+    }
+
     BackHandler(enabled = selectedTab != 0) {
         selectedTab = 0
     }
@@ -126,12 +128,14 @@ private fun LibreSaveRoot(viewModel: LibreSaveViewModel) {
         }
     }
 
+    val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useRail = maxWidth >= 600.dp
 
         if (useRail) {
             Scaffold(
-                contentWindowInsets = WindowInsets.safeDrawing,
+                contentWindowInsets = WindowInsets.systemBars,
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 containerColor = MaterialTheme.colorScheme.background
             ) { innerPadding ->
@@ -139,6 +143,7 @@ private fun LibreSaveRoot(viewModel: LibreSaveViewModel) {
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
+                        .consumeWindowInsets(innerPadding)
                 ) {
                     NavigationRail(modifier = Modifier.fillMaxHeight()) {
                         tabs.forEachIndexed { index, tab ->
@@ -172,25 +177,28 @@ private fun LibreSaveRoot(viewModel: LibreSaveViewModel) {
                 }
             }
         } else {
+            val showBottomBar = !(selectedTab == 2 && isImeVisible)
             Scaffold(
-                contentWindowInsets = WindowInsets.safeDrawing,
+                contentWindowInsets = WindowInsets.systemBars,
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 containerColor = MaterialTheme.colorScheme.background,
                 bottomBar = {
-                    NavigationBar {
-                        tabs.forEachIndexed { index, tab ->
-                            NavigationBarItem(
-                                selected = selectedTab == index,
-                                onClick = { selectedTab = index },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selectedTab == index) tab.selectedIcon else tab.unselectedIcon,
-                                        contentDescription = tab.label
-                                    )
-                                },
-                                label = { Text(tab.label) },
-                                modifier = Modifier.testTag(tab.testTag)
-                            )
+                    if (showBottomBar) {
+                        NavigationBar {
+                            tabs.forEachIndexed { index, tab ->
+                                NavigationBarItem(
+                                    selected = selectedTab == index,
+                                    onClick = { selectedTab = index },
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selectedTab == index) tab.selectedIcon else tab.unselectedIcon,
+                                            contentDescription = tab.label
+                                        )
+                                    },
+                                    label = { Text(tab.label) },
+                                    modifier = Modifier.testTag(tab.testTag)
+                                )
+                            }
                         }
                     }
                 }
@@ -199,7 +207,9 @@ private fun LibreSaveRoot(viewModel: LibreSaveViewModel) {
                     selectedTab = selectedTab,
                     viewModel = viewModel,
                     onSwitchTab = { selectedTab = it },
-                    modifier = Modifier.padding(innerPadding)
+                    modifier = Modifier
+                        .padding(innerPadding)
+                        .consumeWindowInsets(innerPadding)
                 )
             }
         }

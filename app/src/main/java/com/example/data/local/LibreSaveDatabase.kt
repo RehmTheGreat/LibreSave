@@ -38,6 +38,17 @@ abstract class LibreSaveDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: LibreSaveDatabase? = null
 
+        const val MODEL_LFM3_ID = "lfm3_1_7b_uncensored_q4"
+        const val MODEL_K2_ID = "k2_horizon_0_9b_heretic_q4"
+
+        // Legacy v1.0 preset IDs removed cleanly on upgrade to v0.1.1
+        val legacyLocalModelIds: Set<String> = setOf(
+            "lfm3_1_7b_heretic_q4_mp",
+            "k2_horizon_0_9b_abliterated_q4_mp",
+            "lfm3_1_7b_heretic_q4_gguf",
+            "k2_horizon_0_9b_abliterated_q4_gguf"
+        )
+
         fun getInstance(context: Context): LibreSaveDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -70,52 +81,26 @@ abstract class LibreSaveDatabase : RoomDatabase() {
 
         val defaultLocalModels: List<LocalModelEntity> = listOf(
             LocalModelEntity(
-                id = "lfm3_1_7b_heretic_q4_mp",
-                displayName = "LFM3-1.7B Heretic (4-bit)",
-                variantTag = "Uncensored / Heretic / Abliterated",
-                quantization = "INT4 / Q4_K_M",
-                runtimeType = LocalRuntimeType.MEDIAPIPE_TASK,
-                modelIdentifier = "lfm3-1.7b-heretic-q4.task",
+                id = MODEL_LFM3_ID,
+                displayName = "LFM3-1.7B",
+                variantTag = "Uncensored",
+                quantization = "4-bit Q4_K_M · ~1.1 GB",
+                runtimeType = LocalRuntimeType.NATIVE_GGUF,
+                modelIdentifier = "AtomicChat/LFM3-1.7B-Uncensored-GGUF",
                 downloadUrl = "",
                 status = ModelDownloadStatus.NOT_DOWNLOADED,
-                recommendedFlags = "MediaPipe GPU (OpenCL/OpenGL ES) -> XNNPACK CPU fallback",
-                notes = "Import or download a MediaPipe/LiteRT-converted 4-bit LFM3-1.7B Heretic/Abliterated .task bundle for direct zero-server on-device inference with GPU acceleration."
+                notes = "Stronger reasoning & finance chat"
             ),
             LocalModelEntity(
-                id = "k2_horizon_0_9b_abliterated_q4_mp",
-                displayName = "K2 Horizon 0.9B Abliterated (4-bit)",
-                variantTag = "Uncensored / Abliterated / Heretic",
-                quantization = "INT4 / Q4_K_M",
-                runtimeType = LocalRuntimeType.MEDIAPIPE_TASK,
-                modelIdentifier = "k2-horizon-0.9b-abliterated-q4.task",
+                id = MODEL_K2_ID,
+                displayName = "K2 Horizon 0.9B",
+                variantTag = "Heretic",
+                quantization = "4-bit Q4_K_M · ~600 MB",
+                runtimeType = LocalRuntimeType.NATIVE_GGUF,
+                modelIdentifier = "mradermacher/K2-Horizon-0.9B-heretic-i1-GGUF",
                 downloadUrl = "",
                 status = ModelDownloadStatus.NOT_DOWNLOADED,
-                recommendedFlags = "MediaPipe GPU (OpenCL) or XNNPACK 4-thread CPU (ultra-low thermal)",
-                notes = "Ultra-fast sub-1B uncensored/abliterated model ideal for instant transaction categorization and low battery drain on Android."
-            ),
-            LocalModelEntity(
-                id = "lfm3_1_7b_heretic_q4_gguf",
-                displayName = "LFM3-1.7B Heretic Q4_K_M (llama.cpp)",
-                variantTag = "Uncensored / Heretic GGUF",
-                quantization = "Q4_K_M / Q4_0_4_8 (KleidiAI)",
-                runtimeType = LocalRuntimeType.LOCALHOST_GGUF,
-                modelIdentifier = "LFM3-1.7B-Heretic-Q4_K_M",
-                downloadUrl = "",
-                status = ModelDownloadStatus.READY,
-                recommendedFlags = "llama-server -m LFM3-1.7B-Heretic-Q4_K_M.gguf --port 8080 -t 4 -fa on -ctk q8_0 -ctv q8_0 -c 4096 -ngl 99 --mlock",
-                notes = "Fastest Android tok/s for raw GGUF via llama.cpp (ARMv8.2/KleidiAI Q4_0_4_8 or Vulkan GPU). Point Localhost URL to http://127.0.0.1:8080/v1."
-            ),
-            LocalModelEntity(
-                id = "k2_horizon_0_9b_abliterated_q4_gguf",
-                displayName = "K2 Horizon 0.9B Abliterated Q4_K_M (llama.cpp)",
-                variantTag = "Uncensored / Abliterated GGUF",
-                quantization = "Q4_K_M / Q4_0_4_8 (KleidiAI)",
-                runtimeType = LocalRuntimeType.LOCALHOST_GGUF,
-                modelIdentifier = "K2-Horizon-0.9B-Abliterated-Q4_K_M",
-                downloadUrl = "",
-                status = ModelDownloadStatus.READY,
-                recommendedFlags = "llama-server -m K2-Horizon-0.9B-Abliterated-Q4_K_M.gguf --port 8080 -t 4 -fa on -ctk q8_0 -ctv q8_0 -c 4096 -ngl 99 --mlock",
-                notes = "Blazing ~45-70 tok/s on ARM64 Snapdragon/Dimensity big cores with flash-attn + q8_0 KV cache quantization."
+                notes = "Fastest speed & lowest battery use"
             )
         )
     }

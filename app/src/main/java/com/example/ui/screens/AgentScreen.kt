@@ -56,6 +56,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ai.LocalEngineState
 import com.example.data.model.ChatMessageEntity
 import com.example.ui.components.ModelPickerBottomSheet
 import com.example.ui.components.incomeColor
@@ -74,6 +75,7 @@ fun AgentScreen(
     val messages by viewModel.chatMessages.collectAsStateWithLifecycle()
     val agentState by viewModel.agentState.collectAsStateWithLifecycle()
     val localModels by viewModel.localModels.collectAsStateWithLifecycle()
+    val engineState by viewModel.localEngineState.collectAsStateWithLifecycle()
 
     var inputText by remember { mutableStateOf("") }
     var showModelPicker by remember { mutableStateOf(false) }
@@ -89,10 +91,14 @@ fun AgentScreen(
         )
     }
 
+    val activeBadge = remember(settings, localModels) {
+        viewModel.activeModelBadge(settings, localModels)
+    }
+
     LaunchedEffect(messages.size, agentState.streamingBuffer.length) {
         val total = messages.size + if (agentState.isStreaming) 1 else 0
         if (total > 0) {
-            listState.animateScrollToItem(total - 1)
+            listState.scrollToItem(total - 1)
         }
     }
 
@@ -101,7 +107,7 @@ fun AgentScreen(
             .fillMaxSize()
             .imePadding()
     ) {
-        // Top Bar: Agent Title + Live Model Picker Pill + Clear
+        // Top Bar: Live Model Picker Pill + Actions
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -130,7 +136,7 @@ fun AgentScreen(
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = viewModel.activeModelBadge(settings),
+                        text = activeBadge,
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                         maxLines = 1,
@@ -174,7 +180,7 @@ fun AgentScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             if (messages.isEmpty() && !agentState.isStreaming) {
-                item {
+                item(key = "agent_welcome") {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(22.dp),
@@ -184,9 +190,9 @@ fun AgentScreen(
                             modifier = Modifier.padding(20.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Text("LibreSave Finance Agent", style = MaterialTheme.typography.titleLarge)
+                            Text("Finance Agent", style = MaterialTheme.typography.titleLarge)
                             Text(
-                                text = "Has live read & action access to your ledger, monthly spending cap, and merchant rules. Ask for spending advice, classify cryptic transactions, or log new entries directly.",
+                                text = "Ask about your spending cap, log entries, or recategorize merchants.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -203,7 +209,7 @@ fun AgentScreen(
                 }
             }
 
-            items(messages, key = { it.id }) { msg ->
+            items(messages, key = { it.id }, contentType = { it.role }) { msg ->
                 ChatBubbleItem(
                     message = msg,
                     onApplyAction = { viewModel.applyAgentAction(msg) },
@@ -213,6 +219,10 @@ fun AgentScreen(
 
             if (agentState.isStreaming) {
                 item(key = "streaming_bubble") {
+                    val statusLabel = when (val st = engineState) {
+                        is LocalEngineState.Loading -> "Loading ${st.modelName}..."
+                        else -> activeBadge
+                    }
                     Surface(
                         shape = RoundedCornerShape(18.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -226,7 +236,7 @@ fun AgentScreen(
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = viewModel.activeModelBadge(settings),
+                                    text = statusLabel,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -258,7 +268,7 @@ fun AgentScreen(
                             )
                             Spacer(Modifier.height(8.dp))
                             FilledTonalButton(onClick = onNavigateToSettings) {
-                                Text("Configure API Key / Local Model")
+                                Text("Open Settings")
                             }
                         }
                     }
@@ -266,7 +276,7 @@ fun AgentScreen(
             }
         }
 
-        // Bottom Input Composer
+        // Bottom Input Composer — sits flush above keyboard with 0dp gap
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             tonalElevation = 2.dp
@@ -274,13 +284,13 @@ fun AgentScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 OutlinedTextField(
                     value = inputText,
                     onValueChange = { inputText = it },
-                    placeholder = { Text("Ask advice, classify, or log an expense...") },
+                    placeholder = { Text("Ask or log an expense...") },
                     maxLines = 4,
                     shape = RoundedCornerShape(22.dp),
                     modifier = Modifier
@@ -311,14 +321,11 @@ fun AgentScreen(
         ModelPickerBottomSheet(
             settings = settings,
             localModels = localModels,
-            onSelectProvider = { provider, localId ->
-                viewModel.updateSettings { s ->
-                    s.copy(
-                        activeProvider = provider,
-                        activeLocalModelId = localId ?: s.activeLocalModelId
-                    )
-                }
+            engineState = engineState,
+            onSelectModel = { provider, localId, chatGptModel ->
+                viewModel.selectModelFromPicker(provider, localId, chatGptModel)
             },
+            onOpenSettings = onNavigateToSettings,
             onDismiss = { showModelPicker = false }
         )
     }
@@ -375,7 +382,6 @@ private fun ChatBubbleItem(
             }
         }
 
-        // Proposed Agent Action Confirmation Card
         if (!isUser && !message.proposedActionJson.isNullOrBlank()) {
             val actionSummary = remember(message.proposedActionJson) {
                 runCatching { JSONObject(message.proposedActionJson).optString("summary", "Apply action") }
@@ -400,7 +406,7 @@ private fun ChatBubbleItem(
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "Proposed Ledger Action",
+                            text = "Proposed Action",
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
@@ -413,7 +419,7 @@ private fun ChatBubbleItem(
                     when {
                         message.actionApplied -> {
                             Text(
-                                text = "Applied to ledger",
+                                text = "Applied",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = incomeColor()
                             )

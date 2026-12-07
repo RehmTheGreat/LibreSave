@@ -76,9 +76,6 @@ import com.example.ui.components.formatMoney
 import com.example.ui.components.incomeColor
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.viewmodel.LibreSaveViewModel
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
 import java.util.Locale
 
 @Composable
@@ -88,10 +85,8 @@ fun LedgerScreen(
     modifier: Modifier = Modifier
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val allTransactions by viewModel.transactions.collectAsStateWithLifecycle()
+    val ledger by viewModel.ledgerState.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
-    val selectedYear by viewModel.selectedYear.collectAsStateWithLifecycle()
-    val selectedMonth by viewModel.selectedMonth.collectAsStateWithLifecycle()
     val selectedCategoryFilter by viewModel.selectedCategoryFilter.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
 
@@ -101,81 +96,7 @@ fun LedgerScreen(
     var showCapDialog by remember { mutableStateOf(false) }
     var showCustomCatDialog by remember { mutableStateOf(false) }
 
-    val categoryMap = remember(categories) { categories.associateBy { it.id } }
-
-    val monthTransactions = remember(allTransactions, selectedYear, selectedMonth) {
-        allTransactions.filter { tx ->
-            val c = Calendar.getInstance().apply { timeInMillis = tx.timestampMillis }
-            c.get(Calendar.YEAR) == selectedYear && c.get(Calendar.MONTH) == selectedMonth
-        }
-    }
-
-    val filteredTransactions = remember(monthTransactions, selectedCategoryFilter, searchQuery) {
-        monthTransactions.filter { tx ->
-            val matchesCat = when (selectedCategoryFilter) {
-                null -> true
-                "__REVIEW__" -> tx.needsReview
-                else -> tx.categoryId == selectedCategoryFilter
-            }
-            val matchesSearch = searchQuery.isBlank() ||
-                tx.merchant.contains(searchQuery, ignoreCase = true) ||
-                tx.note.contains(searchQuery, ignoreCase = true) ||
-                tx.rawDescription.contains(searchQuery, ignoreCase = true)
-            matchesCat && matchesSearch
-        }
-    }
-
-    val totalSpentMinor = remember(monthTransactions) {
-        monthTransactions.filter { it.type == TxType.EXPENSE }.sumOf { it.amountMinor }
-    }
-    val totalIncomeMinor = remember(monthTransactions) {
-        monthTransactions.filter { it.type == TxType.INCOME }.sumOf { it.amountMinor }
-    }
-    val netMinor = totalIncomeMinor - totalSpentMinor
-    val reviewCount = remember(monthTransactions) { monthTransactions.count { it.needsReview } }
-
-    val capMinor = settings.monthlyCapMinor.coerceAtLeast(100L)
-    val capRatio = totalSpentMinor.toFloat() / capMinor.toFloat()
-    val remainingCapMinor = capMinor - totalSpentMinor
-
-    val daysLeftInMonth = remember(selectedYear, selectedMonth) {
-        val now = Calendar.getInstance()
-        val cal = Calendar.getInstance().apply {
-            set(Calendar.YEAR, selectedYear)
-            set(Calendar.MONTH, selectedMonth)
-            set(Calendar.DAY_OF_MONTH, 1)
-        }
-        val maxDay = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
-        if (now.get(Calendar.YEAR) == selectedYear && now.get(Calendar.MONTH) == selectedMonth) {
-            (maxDay - now.get(Calendar.DAY_OF_MONTH) + 1).coerceAtLeast(1)
-        } else {
-            maxDay
-        }
-    }
-    val dailySafeMinor = (remainingCapMinor / daysLeftInMonth).coerceAtLeast(0L)
-
-    val monthLabel = remember(selectedYear, selectedMonth) {
-        val cal = Calendar.getInstance().apply {
-            set(Calendar.YEAR, selectedYear)
-            set(Calendar.MONTH, selectedMonth)
-            set(Calendar.DAY_OF_MONTH, 1)
-        }
-        SimpleDateFormat("MMMM yyyy", Locale.US).format(cal.time)
-    }
-
-    val groupedByDay = remember(filteredTransactions) {
-        val dayFmt = SimpleDateFormat("EEE, MMM dd", Locale.US)
-        filteredTransactions.groupBy { dayFmt.format(Date(it.timestampMillis)) }
-    }
-
-    val topCategories = remember(monthTransactions) {
-        monthTransactions.filter { it.type == TxType.EXPENSE }
-            .groupBy { it.categoryId }
-            .mapValues { (_, list) -> list.sumOf { it.amountMinor } }
-            .entries
-            .sortedByDescending { it.value }
-            .take(4)
-    }
+    val currency = settings.currencySymbol
 
     Box(modifier = modifier.fillMaxSize()) {
         LazyColumn(
@@ -183,8 +104,7 @@ fun LedgerScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Header: Brand + Month Switcher + Search
-            item {
+            item(key = "header", contentType = "header") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -204,7 +124,7 @@ fun LedgerScreen(
                                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Previous month")
                             }
                             Text(
-                                text = monthLabel,
+                                text = ledger.monthLabel,
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -232,23 +152,25 @@ fun LedgerScreen(
                 }
             }
 
-            item {
-                AnimatedVisibility(visible = showSearch) {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = viewModel::setSearchQuery,
-                        placeholder = { Text("Search merchant, note, or raw narration...") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("ledger_search_input")
-                    )
+            if (showSearch) {
+                item(key = "search_bar", contentType = "search") {
+                    AnimatedVisibility(visible = showSearch) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = viewModel::setSearchQuery,
+                            placeholder = { Text("Search merchant or note...") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("ledger_search_input")
+                        )
+                    }
                 }
             }
 
             // Monthly Spending Cap Hero Card
-            item {
+            item(key = "hero_cap", contentType = "hero") {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(24.dp),
@@ -287,7 +209,7 @@ fun LedgerScreen(
                                     )
                                     Spacer(Modifier.width(4.dp))
                                     Text(
-                                        text = "Cap ${formatMoney(capMinor, settings.currencySymbol)}",
+                                        text = "Cap ${formatMoney(ledger.capMinor, currency)}",
                                         style = MaterialTheme.typography.labelSmall,
                                         fontFamily = MonoFontFamily
                                     )
@@ -298,26 +220,26 @@ fun LedgerScreen(
                         Spacer(Modifier.height(8.dp))
 
                         Text(
-                            text = formatMoney(totalSpentMinor, settings.currencySymbol),
+                            text = formatMoney(ledger.totalSpentMinor, currency),
                             style = MaterialTheme.typography.displayLarge,
                             fontFamily = MonoFontFamily,
-                            color = if (capRatio > 1f) expenseColor() else MaterialTheme.colorScheme.onSurface
+                            color = if (ledger.capRatio > 1f) expenseColor() else MaterialTheme.colorScheme.onSurface
                         )
 
                         Spacer(Modifier.height(4.dp))
 
                         Text(
-                            text = if (remainingCapMinor >= 0) {
-                                "${formatMoney(remainingCapMinor, settings.currencySymbol)} left · ${formatMoney(dailySafeMinor, settings.currencySymbol)}/day safe pace ($daysLeftInMonth d left)"
+                            text = if (ledger.remainingCapMinor >= 0) {
+                                "${formatMoney(ledger.remainingCapMinor, currency)} left · ${formatMoney(ledger.dailySafeMinor, currency)}/day (${ledger.daysLeftInMonth}d left)"
                             } else {
-                                "Over cap by ${formatMoney(-remainingCapMinor, settings.currencySymbol)}"
+                                "Over cap by ${formatMoney(-ledger.remainingCapMinor, currency)}"
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (remainingCapMinor < 0) expenseColor() else MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (ledger.remainingCapMinor < 0) expenseColor() else MaterialTheme.colorScheme.onSurfaceVariant
                         )
 
                         Spacer(Modifier.height(14.dp))
-                        AnimatedCapProgressBar(ratio = capRatio)
+                        AnimatedCapProgressBar(ratio = ledger.capRatio)
                         Spacer(Modifier.height(16.dp))
 
                         Row(
@@ -326,14 +248,14 @@ fun LedgerScreen(
                         ) {
                             SummaryPill(
                                 label = "Income",
-                                value = formatMoney(totalIncomeMinor, settings.currencySymbol, showPlus = true),
+                                value = formatMoney(ledger.totalIncomeMinor, currency, showPlus = true),
                                 accent = incomeColor(),
                                 modifier = Modifier.weight(1f)
                             )
                             SummaryPill(
                                 label = "Net Flow",
-                                value = formatMoney(netMinor, settings.currencySymbol, showPlus = netMinor > 0),
-                                accent = if (netMinor >= 0) incomeColor() else expenseColor(),
+                                value = formatMoney(ledger.netMinor, currency, showPlus = ledger.netMinor > 0),
+                                accent = if (ledger.netMinor >= 0) incomeColor() else expenseColor(),
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -341,9 +263,8 @@ fun LedgerScreen(
                 }
             }
 
-            // Compact Top Category Breakdown
-            if (topCategories.isNotEmpty() && totalSpentMinor > 0L) {
-                item {
+            if (ledger.topCategories.isNotEmpty() && ledger.totalSpentMinor > 0L) {
+                item(key = "top_categories", contentType = "top_cats") {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(18.dp),
@@ -354,12 +275,12 @@ fun LedgerScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
-                                text = "Top Spending Categories",
+                                text = "Top Categories",
                                 style = MaterialTheme.typography.titleSmall
                             )
-                            topCategories.forEach { (catId, amt) ->
-                                val cat = categoryMap[catId]
-                                val pct = (amt.toFloat() / totalSpentMinor.toFloat()).coerceIn(0f, 1f)
+                            ledger.topCategories.forEach { (catId, amt) ->
+                                val cat = ledger.categoryMap[catId]
+                                val pct = (amt.toFloat() / ledger.totalSpentMinor.toFloat()).coerceIn(0f, 1f)
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -370,7 +291,7 @@ fun LedgerScreen(
                                             style = MaterialTheme.typography.bodySmall
                                         )
                                         Text(
-                                            text = "${formatMoney(amt, settings.currencySymbol)} (${(pct * 100).toInt()}%)",
+                                            text = "${formatMoney(amt, currency)} (${(pct * 100).toInt()}%)",
                                             style = MaterialTheme.typography.bodySmall,
                                             fontFamily = MonoFontFamily,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -398,22 +319,21 @@ fun LedgerScreen(
                 }
             }
 
-            // Category Filter Strip
-            item {
+            item(key = "filter_strip", contentType = "filters") {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item {
+                    item(key = "all_chip") {
                         FilterChip(
                             selected = selectedCategoryFilter == null,
                             onClick = { viewModel.setCategoryFilter(null) },
-                            label = { Text("All (${monthTransactions.size})") }
+                            label = { Text("All (${ledger.monthCount})") }
                         )
                     }
-                    if (reviewCount > 0) {
-                        item {
+                    if (ledger.reviewCount > 0) {
+                        item(key = "review_chip") {
                             FilterChip(
                                 selected = selectedCategoryFilter == "__REVIEW__",
                                 onClick = { viewModel.setCategoryFilter("__REVIEW__") },
-                                label = { Text("Needs Review ($reviewCount)") }
+                                label = { Text("Needs Review (${ledger.reviewCount})") }
                             )
                         }
                     }
@@ -429,9 +349,8 @@ fun LedgerScreen(
                 }
             }
 
-            // Empty State or Day-Grouped Transactions
-            if (filteredTransactions.isEmpty()) {
-                item {
+            if (ledger.dayGroups.isEmpty()) {
+                item(key = "empty_state", contentType = "empty") {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(20.dp),
@@ -445,11 +364,11 @@ fun LedgerScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
-                                text = "No transactions for $monthLabel",
+                                text = "No transactions for ${ledger.monthLabel}",
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = "Add an entry manually, import a CSV/PDF bank statement with AI clarification, or enable automatic Bank Notification & SMS capture.",
+                                text = "Add an entry manually or import a CSV/PDF statement.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -464,7 +383,7 @@ fun LedgerScreen(
                                 ) {
                                     Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Manual Entry")
+                                    Text("Add Entry")
                                 }
                                 FilledTonalButton(
                                     onClick = onNavigateToImport,
@@ -472,16 +391,15 @@ fun LedgerScreen(
                                 ) {
                                     Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Import / Sync")
+                                    Text("Import")
                                 }
                             }
                         }
                     }
                 }
             } else {
-                groupedByDay.forEach { (dayHeader, dayList) ->
-                    item(key = "header_$dayHeader") {
-                        val dayNet = dayList.sumOf { if (it.type == TxType.INCOME) it.amountMinor else -it.amountMinor }
+                ledger.dayGroups.forEach { group ->
+                    item(key = "header_${group.header}", contentType = "day_header") {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -489,12 +407,12 @@ fun LedgerScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = dayHeader,
+                                text = group.header,
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Text(
-                                text = formatMoney(dayNet, settings.currencySymbol, showPlus = dayNet > 0),
+                                text = formatMoney(group.dayNetMinor, currency, showPlus = group.dayNetMinor > 0),
                                 style = MaterialTheme.typography.labelSmall,
                                 fontFamily = MonoFontFamily,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -502,12 +420,12 @@ fun LedgerScreen(
                         }
                     }
 
-                    items(dayList, key = { it.id }) { tx ->
-                        val cat = categoryMap[tx.categoryId]
+                    items(group.items, key = { it.id }, contentType = { "tx_row" }) { tx ->
+                        val cat = ledger.categoryMap[tx.categoryId]
                         TransactionRowCard(
                             tx = tx,
                             category = cat,
-                            currency = settings.currencySymbol,
+                            currency = currency,
                             compact = settings.compactMode,
                             onClick = {
                                 editingTx = tx
@@ -539,7 +457,7 @@ fun LedgerScreen(
         TransactionEditorSheet(
             existing = editingTx,
             categories = categories,
-            currency = settings.currencySymbol,
+            currency = currency,
             onDismiss = { showEntrySheet = false },
             onSave = { amount, type, merchant, catId, note, ts ->
                 viewModel.saveTransaction(
@@ -564,7 +482,7 @@ fun LedgerScreen(
     if (showCapDialog) {
         MonthlyCapDialog(
             currentCapMinor = settings.monthlyCapMinor,
-            currency = settings.currencySymbol,
+            currency = currency,
             onDismiss = { showCapDialog = false },
             onConfirm = { newCap ->
                 viewModel.setMonthlyCap(newCap)

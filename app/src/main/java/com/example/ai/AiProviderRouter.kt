@@ -28,13 +28,12 @@ data class AiResponseResult(
 )
 
 /**
- * 100% BYOK + On-Device Multi-Provider LLM Router:
- * - Gemini API (BYOK, default gemini-3.5-flash-lite, supports multimodal PDF page images)
- * - Groq API (BYOK, default qwen3.8-27b, OpenAI-compatible SSE streaming)
- * - Sign in with ChatGPT (OpenAI OAuth 2.0 Bearer token + auto-refresh)
- * - Custom OpenAI-Compatible Provider (any base URL, key, model ID)
- * - On-Device MediaPipe GPU/CPU (LFM3-1.7B Heretic / K2 Horizon 0.9B Abliterated .task bundles)
- * - On-Device Localhost llama.cpp Server (raw 4-bit GGUF uncensored models at peak KleidiAI/Vulkan tok/s)
+ * 100% BYOK + Codex OAuth + Native On-Device Multi-Provider LLM Router:
+ * - Gemini API (BYOK, default gemini-3.5-flash-lite, multimodal)
+ * - Groq API (BYOK, default qwen3.8-27b)
+ * - Login with ChatGPT (OpenAI Codex Responses SSE API, default gpt-6-luna + paid models)
+ * - Custom OpenAI-Compatible Provider
+ * - Native On-Device GGUF via embedded llamacpp-kotlin (auto-load / auto-unload for battery)
  */
 class AiProviderRouter(
     private val repository: LedgerRepository,
@@ -49,13 +48,12 @@ class AiProviderRouter(
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    fun activeModelBadge(settings: AppSettings): String = when (settings.activeProvider) {
+    fun activeModelBadge(settings: AppSettings, localModelName: String? = null): String = when (settings.activeProvider) {
         AiProviderType.GEMINI_BYOK -> "Gemini · ${settings.geminiModelId}"
         AiProviderType.GROQ_BYOK -> "Groq · ${settings.groqModelId}"
-        AiProviderType.CHATGPT_OAUTH -> "ChatGPT · ${settings.chatGptModelId}"
+        AiProviderType.CHATGPT_OAUTH -> "ChatGPT · ${settings.chatGptModelId.ifBlank { "gpt-6-luna" }}"
         AiProviderType.CUSTOM_OPENAI -> "${settings.customProviderName} · ${settings.customModelId}"
-        AiProviderType.LOCAL_MEDIAPIPE -> "On-Device · MediaPipe"
-        AiProviderType.LOCAL_LLAMA_SERVER -> "Local GGUF · ${settings.activeLocalModelId.take(18)}"
+        AiProviderType.LOCAL_GGUF -> "Local · ${localModelName ?: "On-Device"}"
     }
 
     suspend fun streamChat(
@@ -78,7 +76,7 @@ class AiProviderRouter(
             )
             AiProviderType.GROQ_BYOK -> {
                 require(settings.groqApiKey.isNotBlank()) {
-                    "Groq API key is missing. Add your Groq key in Settings -> AI Providers."
+                    "Add your Groq API key in Settings -> Cloud AI & ChatGPT."
                 }
                 streamOpenAiCompatible(
                     baseUrl = "https://api.groq.com/openai/v1",
@@ -92,7 +90,7 @@ class AiProviderRouter(
                     onToken = onToken
                 )
             }
-            AiProviderType.CHATGPT_OAUTH -> streamChatGptOAuth(
+            AiProviderType.CHATGPT_OAUTH -> streamChatGptCodex(
                 settings = settings,
                 systemPrompt = systemPrompt,
                 history = history,
@@ -102,7 +100,7 @@ class AiProviderRouter(
             )
             AiProviderType.CUSTOM_OPENAI -> {
                 require(settings.customBaseUrl.isNotBlank() && settings.customModelId.isNotBlank()) {
-                    "Configure your Custom Provider Base URL and Model ID in Settings -> AI Providers."
+                    "Configure your Custom Provider in Settings -> Cloud AI & ChatGPT."
                 }
                 streamOpenAiCompatible(
                     baseUrl = settings.customBaseUrl,
@@ -116,14 +114,16 @@ class AiProviderRouter(
                     onToken = onToken
                 )
             }
-            AiProviderType.LOCAL_MEDIAPIPE -> {
+            AiProviderType.LOCAL_GGUF -> {
                 val model = repository.getLocalModelById(settings.activeLocalModelId)
-                    ?: error("Select a downloaded MediaPipe .task model in Settings -> On-Device Models.")
-                val combinedPrompt = buildLocalSinglePrompt(systemPrompt, history, userPrompt)
+                    ?: error("Download an on-device model in Settings -> On-Device Models first.")
                 val (text, tps) = localModelManager.generateStreaming(
-                    modelPath = model.localFilePath,
-                    prompt = combinedPrompt,
-                    preferGpu = settings.localPreferGpu,
+                    model = model,
+                    systemPrompt = systemPrompt,
+                    history = history,
+                    userPrompt = userPrompt,
+                    cpuThreads = settings.localCpuThreads,
+                    idleUnloadSeconds = settings.localIdleUnloadSeconds,
                     maxTokens = settings.localMaxTokens,
                     temperature = settings.localTemperature,
                     onToken = onToken
@@ -134,26 +134,10 @@ class AiProviderRouter(
                     tokensPerSec = tps
                 )
             }
-            AiProviderType.LOCAL_LLAMA_SERVER -> {
-                val model = repository.getLocalModelById(settings.activeLocalModelId)
-                val modelSlug = model?.modelIdentifier?.ifBlank { "local-model" } ?: "local-model"
-                val label = model?.displayName ?: "Local GGUF"
-                streamOpenAiCompatible(
-                    baseUrl = settings.localServerUrl.ifBlank { "http://127.0.0.1:8080/v1" },
-                    apiKey = "",
-                    modelId = modelSlug,
-                    providerLabel = "$label (llama.cpp)",
-                    systemPrompt = systemPrompt,
-                    history = history,
-                    userPrompt = userPrompt,
-                    imageJpegs = emptyList(),
-                    onToken = onToken
-                )
-            }
         }
     }
 
-    private suspend fun streamChatGptOAuth(
+    private suspend fun streamChatGptCodex(
         settings: AppSettings,
         systemPrompt: String,
         history: List<AiChatTurn>,
@@ -162,15 +146,17 @@ class AiProviderRouter(
         onToken: (String) -> Unit
     ): AiResponseResult {
         var token = settings.chatGptAccessToken
+        var accountId = settings.chatGptAccountId
         require(token.isNotBlank()) {
-            "Not signed in with ChatGPT yet. Connect your ChatGPT account in Settings -> AI Providers."
+            "Sign in with ChatGPT in Settings -> Cloud AI & ChatGPT."
         }
+        val modelId = settings.chatGptModelId.ifBlank { "gpt-6-luna" }
+
         return try {
-            streamOpenAiCompatible(
-                baseUrl = "https://api.openai.com/v1",
-                apiKey = token,
-                modelId = settings.chatGptModelId.ifBlank { "gpt-4o-mini" },
-                providerLabel = "ChatGPT · ${settings.chatGptModelId.ifBlank { "gpt-4o-mini" }}",
+            executeCodexResponsesStream(
+                accessToken = token,
+                accountId = accountId,
+                modelId = modelId,
                 systemPrompt = systemPrompt,
                 history = history,
                 userPrompt = userPrompt,
@@ -179,12 +165,13 @@ class AiProviderRouter(
             )
         } catch (e: Exception) {
             if (e.message?.contains("HTTP 401") == true && settings.chatGptRefreshToken.isNotBlank()) {
-                token = chatGptOAuthManager.refreshAccessToken().getOrThrow()
-                streamOpenAiCompatible(
-                    baseUrl = "https://api.openai.com/v1",
-                    apiKey = token,
-                    modelId = settings.chatGptModelId.ifBlank { "gpt-4o-mini" },
-                    providerLabel = "ChatGPT · ${settings.chatGptModelId.ifBlank { "gpt-4o-mini" }}",
+                val refreshed = chatGptOAuthManager.refreshAccessToken().getOrThrow()
+                token = refreshed.accessToken
+                accountId = refreshed.accountId
+                executeCodexResponsesStream(
+                    accessToken = token,
+                    accountId = accountId,
+                    modelId = modelId,
                     systemPrompt = systemPrompt,
                     history = history,
                     userPrompt = userPrompt,
@@ -195,6 +182,135 @@ class AiProviderRouter(
                 throw e
             }
         }
+    }
+
+    private fun executeCodexResponsesStream(
+        accessToken: String,
+        accountId: String,
+        modelId: String,
+        systemPrompt: String,
+        history: List<AiChatTurn>,
+        userPrompt: String,
+        imageJpegs: List<ByteArray>,
+        onToken: (String) -> Unit
+    ): AiResponseResult {
+        val inputItems = JSONArray()
+        history.takeLast(10).forEach { turn ->
+            val isUser = turn.role == "user"
+            val contentType = if (isUser) "input_text" else "output_text"
+            inputItems.put(JSONObject().apply {
+                put("type", "message")
+                put("role", if (isUser) "user" else "assistant")
+                put("content", JSONArray().put(JSONObject().apply {
+                    put("type", contentType)
+                    put("text", turn.content)
+                }))
+            })
+        }
+
+        val currentContent = JSONArray()
+        currentContent.put(JSONObject().apply {
+            put("type", "input_text")
+            put("text", userPrompt)
+        })
+        imageJpegs.forEach { jpeg ->
+            val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
+            currentContent.put(JSONObject().apply {
+                put("type", "input_image")
+                put("image_url", "data:image/jpeg;base64,$b64")
+            })
+        }
+        inputItems.put(JSONObject().apply {
+            put("type", "message")
+            put("role", "user")
+            put("content", currentContent)
+        })
+
+        val payload = JSONObject().apply {
+            put("model", modelId)
+            put("instructions", systemPrompt.ifBlank { "You are LibreSave's concise personal finance assistant." })
+            put("input", inputItems)
+            put("stream", true)
+            put("store", false)
+        }
+
+        val reqBuilder = Request.Builder()
+            .url("https://chatgpt.com/backend-api/codex/responses")
+            .header("Authorization", "Bearer ${accessToken.trim()}")
+            .header("OpenAI-Beta", "responses=experimental")
+            .header("originator", "codex_cli_rs")
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+
+        if (accountId.isNotBlank()) {
+            reqBuilder.header("chatgpt-account-id", accountId.trim())
+        }
+
+        val startNanos = System.nanoTime()
+        val acc = StringBuilder()
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val errBody = resp.body?.string().orEmpty().take(320)
+                error("ChatGPT ($modelId) error (HTTP ${resp.code}): $errBody")
+            }
+            val stream = resp.body?.byteStream() ?: error("Empty response stream from ChatGPT.")
+            BufferedReader(InputStreamReader(stream)).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    val trimmed = line!!.trim()
+                    if (trimmed.isEmpty() || !trimmed.startsWith("data:")) continue
+                    val dataStr = trimmed.removePrefix("data:").trim()
+                    if (dataStr.isBlank() || dataStr == "[DONE]") continue
+                    runCatching {
+                        val obj = JSONObject(dataStr)
+                        val eventType = obj.optString("type", "")
+                        when (eventType) {
+                            "response.output_text.delta", "chunk" -> {
+                                val delta = obj.optString("delta", "")
+                                if (delta.isNotEmpty()) {
+                                    acc.append(delta)
+                                    onToken(delta)
+                                }
+                            }
+                            "response.output_text.done" -> {
+                                if (acc.isEmpty()) {
+                                    val fullText = obj.optString("text", "")
+                                    if (fullText.isNotEmpty()) {
+                                        acc.append(fullText)
+                                        onToken(fullText)
+                                    }
+                                }
+                            }
+                            "error", "response.failed" -> {
+                                val msg = obj.optJSONObject("error")?.optString("message")
+                                    ?: obj.optString("message", "ChatGPT returned an error.")
+                                error(msg)
+                            }
+                            else -> {
+                                val fallbackDelta = obj.optString("delta", "")
+                                if (fallbackDelta.isNotEmpty()) {
+                                    acc.append(fallbackDelta)
+                                    onToken(fallbackDelta)
+                                }
+                            }
+                        }
+                    }.onFailure { err ->
+                        if (err is IllegalStateException) throw err
+                    }
+                }
+            }
+        }
+
+        val text = acc.toString().trim()
+        require(text.isNotEmpty()) { "ChatGPT returned an empty response." }
+        val elapsedSec = ((System.nanoTime() - startNanos) / 1_000_000_000.0).coerceAtLeast(0.05)
+        return AiResponseResult(
+            text = text,
+            modelLabel = "ChatGPT · $modelId",
+            tokensPerSec = (text.length / 4.0) / elapsedSec
+        )
     }
 
     private fun streamGeminiByok(
@@ -208,7 +324,7 @@ class AiProviderRouter(
     ): AiResponseResult {
         val cleanKey = apiKey.trim()
         require(cleanKey.isNotBlank()) {
-            "Gemini API key is missing. Add your own Gemini API key in Settings -> AI Providers."
+            "Add your Gemini API key in Settings -> Cloud AI & ChatGPT."
         }
         val cleanModel = modelId.trim().ifBlank { "gemini-3.5-flash-lite" }
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:streamGenerateContent?alt=sse"
@@ -400,7 +516,6 @@ class AiProviderRouter(
                             }
                         }
                     } else if (trimmed.startsWith("{")) {
-                        // Graceful handling if a local server returns non-streamed JSON
                         runCatching {
                             val obj = JSONObject(trimmed)
                             val msg = obj.optJSONArray("choices")
@@ -426,23 +541,5 @@ class AiProviderRouter(
             modelLabel = providerLabel,
             tokensPerSec = (text.length / 4.0) / elapsedSec
         )
-    }
-
-    private fun buildLocalSinglePrompt(
-        systemPrompt: String,
-        history: List<AiChatTurn>,
-        userPrompt: String
-    ): String {
-        val sb = StringBuilder()
-        sb.appendLine("<|system|>")
-        sb.appendLine(systemPrompt)
-        history.takeLast(4).forEach { turn ->
-            sb.appendLine(if (turn.role == "user") "<|user|>" else "<|assistant|>")
-            sb.appendLine(turn.content)
-        }
-        sb.appendLine("<|user|>")
-        sb.appendLine(userPrompt)
-        sb.appendLine("<|assistant|>")
-        return sb.toString()
     }
 }

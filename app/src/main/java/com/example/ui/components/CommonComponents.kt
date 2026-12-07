@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Restaurant
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.ShoppingBag
 import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material.icons.filled.Subscriptions
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.filled.Work
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -57,8 +59,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.ai.LocalEngineState
 import com.example.data.model.LocalModelEntity
-import com.example.data.model.LocalRuntimeType
 import com.example.data.model.ModelDownloadStatus
 import com.example.data.prefs.AiProviderType
 import com.example.data.prefs.AppSettings
@@ -167,9 +169,20 @@ fun SectionCard(
 fun ModelPickerBottomSheet(
     settings: AppSettings,
     localModels: List<LocalModelEntity>,
-    onSelectProvider: (AiProviderType, String?) -> Unit,
+    engineState: LocalEngineState,
+    onSelectModel: (AiProviderType, String?, String?) -> Unit,
+    onOpenSettings: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val downloadedLocal = localModels.filter {
+        it.status == ModelDownloadStatus.READY && it.localFilePath.isNotBlank()
+    }
+    val hasChatGpt = settings.chatGptAccessToken.isNotBlank()
+    val hasGemini = settings.geminiApiKey.isNotBlank()
+    val hasGroq = settings.groqApiKey.isNotBlank()
+    val hasCustom = settings.customBaseUrl.isNotBlank() && settings.customModelId.isNotBlank() && settings.customApiKey.isNotBlank()
+    val hasAnyReady = downloadedLocal.isNotEmpty() || hasChatGpt || hasGemini || hasGroq || hasCustom
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
@@ -180,96 +193,167 @@ fun ModelPickerBottomSheet(
                 .padding(horizontal = 20.dp, vertical = 8.dp)
         ) {
             Text(
-                text = "Choose Active AI Model",
+                text = "Select Model",
                 style = MaterialTheme.typography.titleLarge
             )
-            Text(
-                text = "100% BYOK & On-Device — switch live between your configured cloud keys and downloaded local uncensored models.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
 
             LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                item {
-                    ModelOptionRow(
-                        title = "Gemini · ${settings.geminiModelId}",
-                        subtitle = if (settings.geminiApiKey.isNotBlank()) "BYOK key configured" else "Add your Gemini API key in Settings",
-                        ready = settings.geminiApiKey.isNotBlank(),
-                        selected = settings.activeProvider == AiProviderType.GEMINI_BYOK,
-                        isLocal = false,
-                        testTag = "picker_gemini",
-                        onClick = {
-                            onSelectProvider(AiProviderType.GEMINI_BYOK, null)
-                            onDismiss()
+                if (!hasAnyReady) {
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "No models configured yet. Sign in with ChatGPT, add an API key, or download an on-device model in Settings.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(14.dp)
+                            )
                         }
-                    )
+                    }
                 }
-                item {
-                    ModelOptionRow(
-                        title = "Groq · ${settings.groqModelId}",
-                        subtitle = if (settings.groqApiKey.isNotBlank()) "BYOK key configured · Ultra-fast cloud" else "Add your Groq API key in Settings",
-                        ready = settings.groqApiKey.isNotBlank(),
-                        selected = settings.activeProvider == AiProviderType.GROQ_BYOK,
-                        isLocal = false,
-                        testTag = "picker_groq",
-                        onClick = {
-                            onSelectProvider(AiProviderType.GROQ_BYOK, null)
-                            onDismiss()
-                        }
-                    )
+
+                // Downloaded On-Device Models
+                if (downloadedLocal.isNotEmpty()) {
+                    item {
+                        Text(
+                            text = "ON-DEVICE",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 2.dp, bottom = 2.dp)
+                        )
+                    }
+                    items(downloadedLocal, key = { it.id }) { model ->
+                        val selected = settings.activeProvider == AiProviderType.LOCAL_GGUF &&
+                            settings.activeLocalModelId == model.id
+                        val isLoaded = (engineState as? LocalEngineState.Loaded)?.modelId == model.id
+                        val badge = if (isLoaded) "LIVE" else "STANDBY"
+                        ModelOptionRow(
+                            title = "${model.displayName} (${model.variantTag})",
+                            subtitle = "On-device · Auto-unloads when idle",
+                            badgeText = badge,
+                            selected = selected,
+                            isLocal = true,
+                            testTag = "picker_local_${model.id}",
+                            onClick = {
+                                onSelectModel(AiProviderType.LOCAL_GGUF, model.id, null)
+                                onDismiss()
+                            }
+                        )
+                    }
                 }
-                item {
-                    ModelOptionRow(
-                        title = "ChatGPT · ${settings.chatGptModelId}",
-                        subtitle = if (settings.chatGptAccessToken.isNotBlank()) "Signed in (${settings.chatGptAccountLabel.ifBlank { "Active" }})" else "Sign in with ChatGPT in Settings",
-                        ready = settings.chatGptAccessToken.isNotBlank(),
-                        selected = settings.activeProvider == AiProviderType.CHATGPT_OAUTH,
-                        isLocal = false,
-                        testTag = "picker_chatgpt",
-                        onClick = {
-                            onSelectProvider(AiProviderType.CHATGPT_OAUTH, null)
-                            onDismiss()
-                        }
-                    )
+
+                // ChatGPT Codex Models (when signed in)
+                if (hasChatGpt) {
+                    item {
+                        Text(
+                            text = "CHATGPT (${settings.chatGptAccountLabel.ifBlank { "CONNECTED" }})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
+                        )
+                    }
+                    items(AppSettings.CHATGPT_MODELS, key = { "chatgpt_${it.first}" }) { (modelId, tier) ->
+                        val selected = settings.activeProvider == AiProviderType.CHATGPT_OAUTH &&
+                            settings.chatGptModelId == modelId
+                        ModelOptionRow(
+                            title = modelId,
+                            subtitle = tier,
+                            badgeText = "READY",
+                            selected = selected,
+                            isLocal = false,
+                            testTag = "picker_chatgpt_$modelId",
+                            onClick = {
+                                onSelectModel(AiProviderType.CHATGPT_OAUTH, null, modelId)
+                                onDismiss()
+                            }
+                        )
+                    }
                 }
-                item {
-                    ModelOptionRow(
-                        title = "${settings.customProviderName} · ${settings.customModelId}",
-                        subtitle = if (settings.customBaseUrl.isNotBlank()) settings.customBaseUrl else "Configure Custom OpenAI provider in Settings",
-                        ready = settings.customBaseUrl.isNotBlank() && settings.customModelId.isNotBlank(),
-                        selected = settings.activeProvider == AiProviderType.CUSTOM_OPENAI,
-                        isLocal = false,
-                        testTag = "picker_custom",
-                        onClick = {
-                            onSelectProvider(AiProviderType.CUSTOM_OPENAI, null)
-                            onDismiss()
-                        }
-                    )
+
+                // Cloud BYOK Providers
+                if (hasGemini || hasGroq || hasCustom) {
+                    item {
+                        Text(
+                            text = "CLOUD API",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
+                        )
+                    }
                 }
-                items(localModels, key = { it.id }) { model ->
-                    val isMp = model.runtimeType == LocalRuntimeType.MEDIAPIPE_TASK
-                    val providerType = if (isMp) AiProviderType.LOCAL_MEDIAPIPE else AiProviderType.LOCAL_LLAMA_SERVER
-                    val ready = if (isMp) model.status == ModelDownloadStatus.READY && model.localFilePath.isNotBlank() else true
-                    val selected = settings.activeProvider == providerType && settings.activeLocalModelId == model.id
-                    ModelOptionRow(
-                        title = model.displayName,
-                        subtitle = "${model.variantTag} · ${if (isMp) (if (ready) "Downloaded (.task)" else "Not downloaded yet") else "llama.cpp @ ${settings.localServerUrl}"}",
-                        ready = ready,
-                        selected = selected,
-                        isLocal = true,
-                        testTag = "picker_local_${model.id}",
+
+                if (hasGemini) {
+                    item {
+                        ModelOptionRow(
+                            title = "Gemini · ${settings.geminiModelId}",
+                            subtitle = "API Key",
+                            badgeText = "READY",
+                            selected = settings.activeProvider == AiProviderType.GEMINI_BYOK,
+                            isLocal = false,
+                            testTag = "picker_gemini",
+                            onClick = {
+                                onSelectModel(AiProviderType.GEMINI_BYOK, null, null)
+                                onDismiss()
+                            }
+                        )
+                    }
+                }
+                if (hasGroq) {
+                    item {
+                        ModelOptionRow(
+                            title = "Groq · ${settings.groqModelId}",
+                            subtitle = "API Key",
+                            badgeText = "READY",
+                            selected = settings.activeProvider == AiProviderType.GROQ_BYOK,
+                            isLocal = false,
+                            testTag = "picker_groq",
+                            onClick = {
+                                onSelectModel(AiProviderType.GROQ_BYOK, null, null)
+                                onDismiss()
+                            }
+                        )
+                    }
+                }
+                if (hasCustom) {
+                    item {
+                        ModelOptionRow(
+                            title = "${settings.customProviderName} · ${settings.customModelId}",
+                            subtitle = settings.customBaseUrl,
+                            badgeText = "READY",
+                            selected = settings.activeProvider == AiProviderType.CUSTOM_OPENAI,
+                            isLocal = false,
+                            testTag = "picker_custom",
+                            onClick = {
+                                onSelectModel(AiProviderType.CUSTOM_OPENAI, null, null)
+                                onDismiss()
+                            }
+                        )
+                    }
+                }
+
+                item {
+                    Spacer(Modifier.height(6.dp))
+                    FilledTonalButton(
                         onClick = {
-                            onSelectProvider(providerType, model.id)
                             onDismiss()
-                        }
-                    )
+                            onOpenSettings()
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("picker_manage_settings_btn")
+                    ) {
+                        Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Configure Providers & Downloads")
+                    }
                 }
             }
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(20.dp))
         }
     }
 }
@@ -278,7 +362,7 @@ fun ModelPickerBottomSheet(
 private fun ModelOptionRow(
     title: String,
     subtitle: String,
-    ready: Boolean,
+    badgeText: String,
     selected: Boolean,
     isLocal: Boolean,
     testTag: String,
@@ -301,7 +385,7 @@ private fun ModelOptionRow(
         ) {
             Box(
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(38.dp)
                     .clip(CircleShape)
                     .background(
                         if (selected) MaterialTheme.colorScheme.primary
@@ -313,7 +397,7 @@ private fun ModelOptionRow(
                     imageVector = if (isLocal) Icons.Filled.Memory else Icons.Filled.AutoAwesome,
                     contentDescription = if (isLocal) "On-device model" else "Cloud model",
                     tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier.size(19.dp)
                 )
             }
             Spacer(Modifier.width(12.dp))
@@ -342,11 +426,11 @@ private fun ModelOptionRow(
                 )
             } else {
                 Text(
-                    text = if (ready) "READY" else "SETUP",
+                    text = badgeText,
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = MonoFontFamily,
                     fontWeight = FontWeight.Bold,
-                    color = if (ready) incomeColor() else MaterialTheme.colorScheme.onSurfaceVariant
+                    color = incomeColor()
                 )
             }
         }
