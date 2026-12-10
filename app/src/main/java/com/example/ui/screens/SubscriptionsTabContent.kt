@@ -522,7 +522,7 @@ fun SubscriptionEditorSheet(
     onDismiss: () -> Unit,
     onSave: (
         name: String,
-        amountMajor: Double,
+        amountMinor: Long,
         cycle: String,
         customDays: Int,
         isFreeTrial: Boolean,
@@ -539,7 +539,7 @@ fun SubscriptionEditorSheet(
     var amountText by remember {
         mutableStateOf(
             if (existing != null && existing.amountMinor > 0L) {
-                String.format(Locale.US, "%.2f", existing.amountMinor / 100.0)
+                com.example.data.MoneyMath.formatMinorDecimal(existing.amountMinor)
             } else ""
         )
     }
@@ -748,11 +748,19 @@ fun SubscriptionEditorSheet(
                         shakeController.shake()
                         return@TactileButton
                     }
-                    val amt = amountText.toDoubleOrNull() ?: 0.0
+                    val parsedMinor = if (amountText.isBlank()) {
+                        0L
+                    } else {
+                        com.example.data.MoneyMath.parseMajorToMinor(amountText, allowZero = true)
+                    }
+                    if (parsedMinor == null) {
+                        shakeController.shake()
+                        return@TactileButton
+                    }
                     val customDays = customDaysText.toIntOrNull()?.coerceIn(1, 365) ?: 30
                     onSave(
                         name,
-                        amt,
+                        parsedMinor,
                         billingCycle,
                         customDays,
                         isFreeTrial,
@@ -786,13 +794,17 @@ fun SubscriptionEditorSheet(
     }
 
     if (showDatePicker) {
-        val pickerState = rememberDatePickerState(initialSelectedDateMillis = targetDateMillis)
+        val pickerState = rememberDatePickerState(
+            initialSelectedDateMillis = com.example.data.MoneyMath.localMillisToUtcDatePickerMillis(targetDateMillis)
+        )
         DatePickerDialog(
             onDismissRequest = { showDatePicker = false },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        pickerState.selectedDateMillis?.let { targetDateMillis = it }
+                        pickerState.selectedDateMillis?.let {
+                            targetDateMillis = com.example.data.MoneyMath.utcDatePickerMillisToLocalNoon(it)
+                        }
                         showDatePicker = false
                     }
                 ) { Text("OK") }

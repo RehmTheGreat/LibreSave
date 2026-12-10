@@ -76,7 +76,7 @@ data class CategoryEntity(
 
 @Entity(
     tableName = "merchant_rules",
-    indices = [Index(value = ["normalizedPattern"], unique = true)]
+    indices = [Index(value = ["normalizedPattern", "directionFilter"], unique = true)]
 )
 data class MerchantRuleEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -220,17 +220,7 @@ data class SubscriptionEntity(
     fun normalizedMonthlyMinor(): Long {
         if (status != SubscriptionStatus.ACTIVE) return 0L
         if (isFreeTrial) return 0L
-        return when (billingCycle) {
-            SubscriptionCycle.WEEKLY -> (amountMinor * 52L) / 12L
-            SubscriptionCycle.MONTHLY -> amountMinor
-            SubscriptionCycle.QUARTERLY -> amountMinor / 3L
-            SubscriptionCycle.YEARLY -> amountMinor / 12L
-            SubscriptionCycle.CUSTOM_DAYS -> {
-                val days = customCycleDays.coerceAtLeast(1)
-                (amountMinor * 30L) / days
-            }
-            else -> amountMinor
-        }
+        return com.example.data.MoneyMath.normalizeMonthlyMinor(amountMinor, billingCycle, customCycleDays)
     }
 
     /** The upcoming deadline timestamp to alert on (trial end for free trials, otherwise next billing). */
@@ -252,14 +242,14 @@ data class SubscriptionEntity(
         return if (diff >= 0) ((diff + DAY_MS - 1) / DAY_MS).toInt() else (diff / DAY_MS).toInt()
     }
 
-    /** Advances [nextBillingMillis] forward by cycle increments until it is strictly after [nowMillis]. */
+    /** Advances [nextBillingMillis] forward from its original anchor day until strictly after [nowMillis]. */
     fun advanceBillingPast(nowMillis: Long): Long {
+        if (nextBillingMillis > nowMillis) return nextBillingMillis
+        var step = 1
         var next = nextBillingMillis
-        if (next > nowMillis) return next
-        var guard = 0
-        while (next <= nowMillis && guard < 120) {
-            next = addOneCycle(next, billingCycle, customCycleDays)
-            guard++
+        while (next <= nowMillis && step <= 120) {
+            next = addCyclesFromAnchor(nextBillingMillis, billingCycle, customCycleDays, step)
+            step++
         }
         return next
     }
@@ -267,18 +257,64 @@ data class SubscriptionEntity(
     companion object {
         const val DAY_MS = 86_400_000L
 
-        fun addOneCycle(baseMillis: Long, billingCycle: String, customCycleDays: Int = 30): Long {
-            val cal = java.util.Calendar.getInstance().apply { timeInMillis = baseMillis }
+        fun addOneCycle(baseMillis: Long, billingCycle: String, customCycleDays: Int = 30): Long =
+            addCyclesFromAnchor(baseMillis, billingCycle, customCycleDays, cycles = 1)
+
+        fun addCyclesFromAnchor(
+            anchorMillis: Long,
+            billingCycle: String,
+            customCycleDays: Int = 30,
+            cycles: Int = 1
+        ): Long {
+            val steps = cycles.coerceAtLeast(1)
+            val cal = java.util.Calendar.getInstance().apply { timeInMillis = anchorMillis }
             when (billingCycle) {
-                SubscriptionCycle.WEEKLY -> cal.add(java.util.Calendar.DAY_OF_YEAR, 7)
-                SubscriptionCycle.MONTHLY -> cal.add(java.util.Calendar.MONTH, 1)
-                SubscriptionCycle.QUARTERLY -> cal.add(java.util.Calendar.MONTH, 3)
-                SubscriptionCycle.YEARLY -> cal.add(java.util.Calendar.YEAR, 1)
-                SubscriptionCycle.CUSTOM_DAYS -> cal.add(java.util.Calendar.DAY_OF_YEAR, customCycleDays.coerceAtLeast(1))
-                else -> cal.add(java.util.Calendar.MONTH, 1)
+                SubscriptionCycle.WEEKLY -> cal.add(java.util.Calendar.DAY_OF_YEAR, 7 * steps)
+                SubscriptionCycle.MONTHLY -> cal.add(java.util.Calendar.MONTH, steps)
+                SubscriptionCycle.QUARTERLY -> cal.add(java.util.Calendar.MONTH, 3 * steps)
+                SubscriptionCycle.YEARLY -> cal.add(java.util.Calendar.YEAR, steps)
+                SubscriptionCycle.CUSTOM_DAYS -> cal.add(
+                    java.util.Calendar.DAY_OF_YEAR,
+                    customCycleDays.coerceIn(1, 365) * steps
+                )
+                else -> cal.add(java.util.Calendar.MONTH, steps)
             }
             return cal.timeInMillis
         }
     }
 }
+
+object AuditAction {
+    const val CREATE = "CREATE"
+    const val UPDATE = "UPDATE"
+    const val DELETE = "DELETE"
+    const val BULK_UPDATE = "BULK_UPDATE"
+    const val BULK_DELETE = "BULK_DELETE"
+    const val RESET = "RESET"
+    const val RESTORE = "RESTORE"
+}
+
+/**
+ * Append-only financial audit log. Protected by SQLite BEFORE UPDATE / BEFORE DELETE triggers
+ * so every creation, edit, deletion, bulk action, reset, and restore of financial records leaves
+ * an immutable local trace.
+ */
+@Entity(
+    tableName = "audit_logs",
+    indices = [
+        Index(value = ["timestampMillis"]),
+        Index(value = ["entityType", "entityId"])
+    ]
+)
+data class AuditLogEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val entityType: String, // TRANSACTION, SUBSCRIPTION, CATEGORY, WORKSPACE
+    val entityId: Long? = null,
+    val action: String, // AuditAction.*
+    val source: String, // MANUAL, AGENT, NOTIFICATION_ACTION, IMPORT, RESTORE, SYSTEM
+    val beforeJson: String? = null,
+    val afterJson: String? = null,
+    val summary: String = "",
+    val timestampMillis: Long = System.currentTimeMillis()
+)
 

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Enforce HTTPS globally so financial backups and API keys never traverse plaintext HTTP. -->
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- Allow loopback HTTP solely for the ephemeral 127.0.0.1:1455 Codex OAuth callback listener. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

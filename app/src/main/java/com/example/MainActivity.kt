@@ -139,6 +139,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshCurrentDate()
+    }
+
     override fun onStop() {
         super.onStop()
         viewModel.onAppBackgrounded()

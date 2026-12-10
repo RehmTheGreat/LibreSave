@@ -97,8 +97,8 @@ object BankAlertParser {
 
     // Matches currency symbol/code followed by amount OR amount followed by currency code
     private val amountRegexList = listOf(
-        Regex("""(?:USD|EUR|GBP|INR|PKR|AED|SAR|CAD|AUD|SGD|TRY|NGN|RS\.?|INR\.?|PKR\.?|\$|€|£|₹)\s*([0-9]{1,3}(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)""", RegexOption.IGNORE_CASE),
-        Regex("""([0-9]{1,3}(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\s*(?:USD|EUR|GBP|INR|PKR|AED|SAR|CAD|AUD|SGD|RS\.?|RUPEES)""", RegexOption.IGNORE_CASE)
+        Regex("""(?:USD|EUR|GBP|INR|PKR|AED|SAR|CAD|AUD|SGD|TRY|NGN|RS\.?|INR\.?|PKR\.?|\$|€|£|₹)\s*([0-9]{1,3}(?:,[0-9]{2,3})*(?:\.[0-9]{1,4})?|[0-9]+(?:\.[0-9]{1,4})?)(?![0-9])""", RegexOption.IGNORE_CASE),
+        Regex("""([0-9]{1,3}(?:,[0-9]{2,3})*(?:\.[0-9]{1,4})?|[0-9]+(?:\.[0-9]{1,4})?)(?![0-9])\s*(?:USD|EUR|GBP|INR|PKR|AED|SAR|CAD|AUD|SGD|RS\.?|RUPEES)""", RegexOption.IGNORE_CASE)
     )
 
     private val merchantPatterns = listOf(
@@ -144,8 +144,8 @@ object BankAlertParser {
         if (!hasCredit && !hasDebit) return null
 
         // 4. Extract transaction amount (ignoring balance amounts & promotional "get Rs 100" snippets)
-        val amountDouble = extractTransactionAmount(combined) ?: return null
-        if (amountDouble <= 0.0 || amountDouble > 100_000_000.0) return null
+        val amountMinor = extractTransactionAmountMinor(combined) ?: return null
+        if (!com.example.data.MoneyMath.isValidTxAmountMinor(amountMinor)) return null
 
         val rawDirection = when {
             hasCredit && !hasDebit -> TxType.INCOME
@@ -165,7 +165,7 @@ object BankAlertParser {
         )
 
         return ParsedBankAlert(
-            amountMinor = (amountDouble * 100.0).roundToLong(),
+            amountMinor = amountMinor,
             type = decision.type,
             merchant = merchant,
             suggestedCategoryId = decision.categoryId,
@@ -174,7 +174,7 @@ object BankAlertParser {
         )
     }
 
-    private fun extractTransactionAmount(text: String): Double? {
+    private fun extractTransactionAmountMinor(text: String): Long? {
         for (regex in amountRegexList) {
             val matches = regex.findAll(text).toList()
             for (match in matches) {
@@ -189,8 +189,8 @@ object BankAlertParser {
                     continue
                 }
                 val numeric = match.groupValues[1].replace(",", "")
-                val parsed = numeric.toDoubleOrNull()
-                if (parsed != null && parsed > 0.0) return parsed
+                val parsedMinor = com.example.data.MoneyMath.parseMajorToMinor(numeric, allowZero = false)
+                if (parsedMinor != null) return parsedMinor
             }
         }
         return null

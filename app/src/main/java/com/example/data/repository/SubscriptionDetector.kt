@@ -63,10 +63,11 @@ object SubscriptionDetector {
             val isKnownSub = knownSubKeywords.any { lowerMerchant.contains(it) }
 
             if (sorted.size >= 2) {
-                // Check amount stability within 12% and interval consistency
+                // Check amount stability within 12% and interval consistency (overflow-safe integer math)
                 val latestAmt = latest.amountMinor
+                val tolerance = ((latestAmt / 100L) * 12L + ((latestAmt % 100L) * 12L) / 100L).coerceAtLeast(100L)
                 val similar = sorted.filter {
-                    abs(it.amountMinor - latestAmt) <= (latestAmt * 0.12).toLong().coerceAtLeast(100L)
+                    abs(it.amountMinor - latestAmt) <= tolerance
                 }
                 if (similar.size >= 2) {
                     val gapsDays = similar.zipWithNext { newer, older ->

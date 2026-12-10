@@ -2,6 +2,7 @@ package com.example.data.prefs
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -276,6 +277,10 @@ class AppSettingsRepository(private val context: Context) {
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
+        fromPreferences(prefs)
+    }
+
+    private fun fromPreferences(prefs: Preferences): AppSettings {
         val storedLocalId = prefs[Keys.ACTIVE_LOCAL_MODEL_ID]
         val cleanLocalId = if (storedLocalId.isNullOrBlank() || storedLocalId in LibreSaveDatabase.legacyLocalModelIds) {
             LibreSaveDatabase.MODEL_LFM3_ID
@@ -284,7 +289,7 @@ class AppSettingsRepository(private val context: Context) {
         }
         val cleanChatGptModel = AppSettings.cleanChatGptModelId(prefs[Keys.CHATGPT_MODEL_ID])
 
-        AppSettings(
+        return AppSettings(
             themeMode = prefs[Keys.THEME_MODE]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: ThemeMode.DARK,
             useDynamicColor = prefs[Keys.DYNAMIC_COLOR] ?: true,
             amoledBlack = prefs[Keys.AMOLED_BLACK] ?: false,
@@ -353,80 +358,90 @@ class AppSettingsRepository(private val context: Context) {
         )
     }
 
+    private fun writeToPreferences(prefs: MutablePreferences, s: AppSettings) {
+        prefs[Keys.THEME_MODE] = s.themeMode.name
+        prefs[Keys.DYNAMIC_COLOR] = s.useDynamicColor
+        prefs[Keys.AMOLED_BLACK] = s.amoledBlack
+        prefs[Keys.ACCENT_PALETTE] = s.accentPalette.name
+        prefs[Keys.COMPACT_MODE] = s.compactMode
+        prefs[Keys.CURRENCY_SYMBOL] = s.currencySymbol
+        prefs[Keys.MONTHLY_CAP_MINOR] = s.monthlyCapMinor
+
+        prefs[Keys.SHOW_MESSAGE_TIMESTAMPS] = s.showMessageTimestamps
+        prefs[Keys.SHOW_TOKEN_SPEED] = s.showTokenSpeed
+        prefs[Keys.APP_FONT_SCALE] = s.appFontScale.coerceIn(0.85f, 1.35f)
+        prefs[Keys.AGENT_FONT_SIZE_SP] = s.agentFontSizeSp.coerceIn(14f, 22f)
+
+        prefs[Keys.NOTIFY_DOWNLOADS] = s.notifyDownloads
+        prefs[Keys.NOTIFY_LIVE_TX] = s.notifyLiveTransactions
+        prefs[Keys.NOTIFY_BUDGET_SUBS] = s.notifyBudgetAndSubs
+        prefs[Keys.NOTIFY_UPDATES] = s.notifyUpdates
+        prefs[Keys.NOTIFY_REVIEW_DIGEST] = s.notifyReviewDigest
+        prefs[Keys.LAST_CAP_80_MONTH] = s.lastCap80AlertMonth
+        prefs[Keys.LAST_CAP_100_MONTH] = s.lastCap100AlertMonth
+
+        prefs[Keys.AUTO_CAPTURE_NOTIF] = s.autoCaptureNotifications
+        prefs[Keys.AUTO_CAPTURE_SMS] = s.autoCaptureSms
+        prefs[Keys.WATCHED_PACKAGES] = s.watchedPackages
+
+        prefs[Keys.ACTIVE_PROVIDER] = s.activeProvider.name
+        prefs[Keys.GEMINI_API_KEY] = s.geminiApiKey
+        prefs[Keys.GEMINI_MODEL_ID] = s.geminiModelId
+        prefs[Keys.GROQ_API_KEY] = s.groqApiKey
+        prefs[Keys.GROQ_MODEL_ID] = s.groqModelId
+        prefs[Keys.CHATGPT_ACCESS_TOKEN] = s.chatGptAccessToken
+        prefs[Keys.CHATGPT_REFRESH_TOKEN] = s.chatGptRefreshToken
+        prefs[Keys.CHATGPT_ACCOUNT_ID] = s.chatGptAccountId
+        prefs[Keys.CHATGPT_ACCOUNT_LABEL] = s.chatGptAccountLabel
+        prefs[Keys.CHATGPT_MODEL_ID] = s.chatGptModelId
+        prefs[Keys.CUSTOM_PROVIDER_NAME] = s.customProviderName
+        prefs[Keys.CUSTOM_BASE_URL] = s.customBaseUrl
+        prefs[Keys.CUSTOM_API_KEY] = s.customApiKey
+        prefs[Keys.CUSTOM_MODEL_ID] = s.customModelId
+
+        prefs[Keys.CACHED_CHATGPT_MODELS] = s.cachedChatGptModelsJson
+        prefs[Keys.CACHED_GEMINI_MODELS] = s.cachedGeminiModelsJson
+        prefs[Keys.CACHED_GROQ_MODELS] = s.cachedGroqModelsJson
+        prefs[Keys.CACHED_CUSTOM_MODELS] = s.cachedCustomModelsJson
+
+        prefs[Keys.ACTIVE_LOCAL_MODEL_ID] = s.activeLocalModelId
+        prefs[Keys.LOCAL_CPU_THREADS] = s.localCpuThreads
+        prefs[Keys.LOCAL_IDLE_UNLOAD_SEC] = s.localIdleUnloadSeconds
+        prefs[Keys.LOCAL_MAX_TOKENS] = s.localMaxTokens
+        prefs[Keys.LOCAL_TEMPERATURE] = s.localTemperature
+
+        prefs[Keys.ACCOUNT_NUMBER_16] = s.accountNumber16
+        prefs[Keys.LAST_SERVER_SYNC] = s.lastServerSyncMillis
+        prefs[Keys.AUTO_BACKUP_ENABLED] = s.autoBackupEnabled
+        prefs[Keys.LAST_BACKUP_ERROR] = s.lastBackupError
+
+        prefs[Keys.DISMISSED_SUB_PATTERNS] = s.dismissedSubPatterns
+
+        prefs[Keys.AUTO_CHECK_UPDATES] = s.autoCheckUpdates
+        prefs[Keys.LAST_UPDATE_CHECK] = s.lastUpdateCheckMillis
+        prefs[Keys.LATEST_KNOWN_VERSION] = s.latestKnownVersion
+        prefs[Keys.LATEST_RELEASE_URL] = s.latestReleaseUrl
+        prefs[Keys.LATEST_RELEASE_APK_URL] = s.latestReleaseApkUrl
+        prefs[Keys.LATEST_RELEASE_NOTES] = s.latestReleaseNotes
+    }
+
     suspend fun getSettingsOnce(): AppSettings = settingsFlow.first()
 
+    /**
+     * Atomically reads current preferences and writes the transformed state inside a single
+     * DataStore transaction so concurrent callers never lose updates.
+     */
     suspend fun update(transform: (AppSettings) -> AppSettings) {
-        val current = getSettingsOnce()
-        val updated = transform(current)
-        saveAll(updated)
+        context.dataStore.edit { prefs ->
+            val current = fromPreferences(prefs)
+            val updated = transform(current)
+            writeToPreferences(prefs, updated)
+        }
     }
 
     suspend fun saveAll(s: AppSettings) {
         context.dataStore.edit { prefs ->
-            prefs[Keys.THEME_MODE] = s.themeMode.name
-            prefs[Keys.DYNAMIC_COLOR] = s.useDynamicColor
-            prefs[Keys.AMOLED_BLACK] = s.amoledBlack
-            prefs[Keys.ACCENT_PALETTE] = s.accentPalette.name
-            prefs[Keys.COMPACT_MODE] = s.compactMode
-            prefs[Keys.CURRENCY_SYMBOL] = s.currencySymbol
-            prefs[Keys.MONTHLY_CAP_MINOR] = s.monthlyCapMinor
-
-            prefs[Keys.SHOW_MESSAGE_TIMESTAMPS] = s.showMessageTimestamps
-            prefs[Keys.SHOW_TOKEN_SPEED] = s.showTokenSpeed
-            prefs[Keys.APP_FONT_SCALE] = s.appFontScale.coerceIn(0.85f, 1.35f)
-            prefs[Keys.AGENT_FONT_SIZE_SP] = s.agentFontSizeSp.coerceIn(14f, 22f)
-
-            prefs[Keys.NOTIFY_DOWNLOADS] = s.notifyDownloads
-            prefs[Keys.NOTIFY_LIVE_TX] = s.notifyLiveTransactions
-            prefs[Keys.NOTIFY_BUDGET_SUBS] = s.notifyBudgetAndSubs
-            prefs[Keys.NOTIFY_UPDATES] = s.notifyUpdates
-            prefs[Keys.NOTIFY_REVIEW_DIGEST] = s.notifyReviewDigest
-            prefs[Keys.LAST_CAP_80_MONTH] = s.lastCap80AlertMonth
-            prefs[Keys.LAST_CAP_100_MONTH] = s.lastCap100AlertMonth
-
-            prefs[Keys.AUTO_CAPTURE_NOTIF] = s.autoCaptureNotifications
-            prefs[Keys.AUTO_CAPTURE_SMS] = s.autoCaptureSms
-            prefs[Keys.WATCHED_PACKAGES] = s.watchedPackages
-
-            prefs[Keys.ACTIVE_PROVIDER] = s.activeProvider.name
-            prefs[Keys.GEMINI_API_KEY] = s.geminiApiKey
-            prefs[Keys.GEMINI_MODEL_ID] = s.geminiModelId
-            prefs[Keys.GROQ_API_KEY] = s.groqApiKey
-            prefs[Keys.GROQ_MODEL_ID] = s.groqModelId
-            prefs[Keys.CHATGPT_ACCESS_TOKEN] = s.chatGptAccessToken
-            prefs[Keys.CHATGPT_REFRESH_TOKEN] = s.chatGptRefreshToken
-            prefs[Keys.CHATGPT_ACCOUNT_ID] = s.chatGptAccountId
-            prefs[Keys.CHATGPT_ACCOUNT_LABEL] = s.chatGptAccountLabel
-            prefs[Keys.CHATGPT_MODEL_ID] = s.chatGptModelId
-            prefs[Keys.CUSTOM_PROVIDER_NAME] = s.customProviderName
-            prefs[Keys.CUSTOM_BASE_URL] = s.customBaseUrl
-            prefs[Keys.CUSTOM_API_KEY] = s.customApiKey
-            prefs[Keys.CUSTOM_MODEL_ID] = s.customModelId
-
-            prefs[Keys.CACHED_CHATGPT_MODELS] = s.cachedChatGptModelsJson
-            prefs[Keys.CACHED_GEMINI_MODELS] = s.cachedGeminiModelsJson
-            prefs[Keys.CACHED_GROQ_MODELS] = s.cachedGroqModelsJson
-            prefs[Keys.CACHED_CUSTOM_MODELS] = s.cachedCustomModelsJson
-
-            prefs[Keys.ACTIVE_LOCAL_MODEL_ID] = s.activeLocalModelId
-            prefs[Keys.LOCAL_CPU_THREADS] = s.localCpuThreads
-            prefs[Keys.LOCAL_IDLE_UNLOAD_SEC] = s.localIdleUnloadSeconds
-            prefs[Keys.LOCAL_MAX_TOKENS] = s.localMaxTokens
-            prefs[Keys.LOCAL_TEMPERATURE] = s.localTemperature
-
-            prefs[Keys.ACCOUNT_NUMBER_16] = s.accountNumber16
-            prefs[Keys.LAST_SERVER_SYNC] = s.lastServerSyncMillis
-            prefs[Keys.AUTO_BACKUP_ENABLED] = s.autoBackupEnabled
-            prefs[Keys.LAST_BACKUP_ERROR] = s.lastBackupError
-
-            prefs[Keys.DISMISSED_SUB_PATTERNS] = s.dismissedSubPatterns
-
-            prefs[Keys.AUTO_CHECK_UPDATES] = s.autoCheckUpdates
-            prefs[Keys.LAST_UPDATE_CHECK] = s.lastUpdateCheckMillis
-            prefs[Keys.LATEST_KNOWN_VERSION] = s.latestKnownVersion
-            prefs[Keys.LATEST_RELEASE_URL] = s.latestReleaseUrl
-            prefs[Keys.LATEST_RELEASE_APK_URL] = s.latestReleaseApkUrl
-            prefs[Keys.LATEST_RELEASE_NOTES] = s.latestReleaseNotes
+            writeToPreferences(prefs, s)
         }
     }
 }

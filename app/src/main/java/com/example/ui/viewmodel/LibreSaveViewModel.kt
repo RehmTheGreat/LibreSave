@@ -36,6 +36,7 @@ import com.example.parser.PdfExtractOutcome
 import com.example.parser.StagedTransaction
 import com.example.parser.StatementParser
 import com.example.updater.AppUpdateState
+import com.example.data.MoneyMath
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -49,13 +50,14 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
-import kotlin.math.roundToLong
 
 data class LedgerDayGroup(
     val header: String,
@@ -200,8 +202,15 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     val is64BitDevice: Boolean
         get() = localModelManager.is64BitDevice()
 
-    private val nowCal = Calendar.getInstance()
-    private val _selectedYearMonth = MutableStateFlow(nowCal.get(Calendar.YEAR) to nowCal.get(Calendar.MONTH))
+    private fun currentDayKey(): Int {
+        val c = Calendar.getInstance()
+        return c.get(Calendar.YEAR) * 1000 + c.get(Calendar.DAY_OF_YEAR)
+    }
+
+    private val _selectedYearMonth = MutableStateFlow(
+        Calendar.getInstance().let { it.get(Calendar.YEAR) to it.get(Calendar.MONTH) }
+    )
+    private val _currentDayTick = MutableStateFlow(currentDayKey())
 
     private val _ledgerTab = MutableStateFlow(0) // 0 = Spending, 1 = Transfers, 2 = Subs
     val ledgerTab: StateFlow<Int> = _ledgerTab.asStateFlow()
@@ -230,12 +239,25 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     private val _lastDeletedTransaction = MutableStateFlow<TransactionEntity?>(null)
     val lastDeletedTransaction: StateFlow<TransactionEntity?> = _lastDeletedTransaction.asStateFlow()
 
+    private val txSaveMutex = Mutex()
+    private val subSaveMutex = Mutex()
+    private val importCommitMutex = Mutex()
+    private val agentActionMutex = Mutex()
+    private val backupMutex = Mutex()
+
     private var codexLoginJob: Job? = null
     private var updateDownloadJob: Job? = null
     private var activeAgentJob: Job? = null
 
     val currentVersionName: String
         get() = appUpdateManager.currentVersionName()
+
+    fun refreshCurrentDate() {
+        val nextKey = currentDayKey()
+        if (_currentDayTick.value != nextKey) {
+            _currentDayTick.value = nextKey
+        }
+    }
 
     /**
      * Off-main-thread precomputed ledger state separating Spending/Income from Non-Expenses/Transfers
@@ -245,7 +267,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         transactions,
         categories,
         settings,
-        _selectedYearMonth,
+        combine(_selectedYearMonth, _currentDayTick) { ym, _ -> ym },
         combine(_selectedCategoryFilter, _searchQuery) { cat, query -> cat to query }
     ) { allTxs, cats, s, ym, filterPair ->
         val (year, month) = ym
@@ -269,19 +291,23 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         for (tx in allTxs) {
             cal.timeInMillis = tx.timestampMillis
             if (cal.get(Calendar.YEAR) == year && cal.get(Calendar.MONTH) == month) {
-                if (tx.type == TxType.NON_EXPENSE) {
-                    nonExpenseTxs.add(tx)
-                    totalNonExpense += tx.amountMinor
-                    if (tx.needsReview) nonExpenseReviewCount++
-                } else {
-                    spendingTxs.add(tx)
-                    if (tx.type == TxType.EXPENSE) {
-                        totalSpent += tx.amountMinor
-                        catSpend[tx.categoryId] = (catSpend[tx.categoryId] ?: 0L) + tx.amountMinor
-                    } else {
-                        totalIncome += tx.amountMinor
+                when (tx.type) {
+                    TxType.NON_EXPENSE -> {
+                        nonExpenseTxs.add(tx)
+                        totalNonExpense = MoneyMath.safeAddMinor(totalNonExpense, tx.amountMinor)
+                        if (tx.needsReview) nonExpenseReviewCount++
                     }
-                    if (tx.needsReview) reviewCount++
+                    TxType.EXPENSE -> {
+                        spendingTxs.add(tx)
+                        totalSpent = MoneyMath.safeAddMinor(totalSpent, tx.amountMinor)
+                        catSpend[tx.categoryId] = MoneyMath.safeAddMinor(catSpend[tx.categoryId] ?: 0L, tx.amountMinor)
+                        if (tx.needsReview) reviewCount++
+                    }
+                    TxType.INCOME -> {
+                        spendingTxs.add(tx)
+                        totalIncome = MoneyMath.safeAddMinor(totalIncome, tx.amountMinor)
+                        if (tx.needsReview) reviewCount++
+                    }
                 }
             }
         }
@@ -312,11 +338,12 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
             return groupedMap.map { (header, items) ->
                 var dayNet = 0L
                 for (item in items) {
-                    dayNet += when {
+                    val signed = when {
                         isNonExpenseList -> item.amountMinor
                         item.type == TxType.INCOME -> item.amountMinor
                         else -> -item.amountMinor
                     }
+                    dayNet = MoneyMath.safeAddMinor(dayNet, signed)
                 }
                 LedgerDayGroup(header = header, dayNetMinor = dayNet, items = items)
             }
@@ -336,9 +363,9 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
             maxDay
         }
 
-        val capMinor = s.monthlyCapMinor.coerceAtLeast(100L)
-        val remainingCap = capMinor - totalSpent
-        val dailySafe = (remainingCap / daysLeft).coerceAtLeast(0L)
+        val capMinor = s.monthlyCapMinor.coerceAtLeast(0L)
+        val remainingCap = if (capMinor > 0L) capMinor - totalSpent else 0L
+        val dailySafe = if (capMinor > 0L) (remainingCap / daysLeft).coerceAtLeast(0L) else 0L
         val topCats = catSpend.entries
             .sortedByDescending { it.value }
             .take(4)
@@ -356,7 +383,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
             totalNonExpenseMinor = totalNonExpense,
             netMinor = totalIncome - totalSpent,
             capMinor = capMinor,
-            capRatio = totalSpent.toFloat() / capMinor.toFloat(),
+            capRatio = MoneyMath.ratioUsed(totalSpent, capMinor),
             remainingCapMinor = remainingCap,
             daysLeftInMonth = daysLeft,
             dailySafeMinor = dailySafe,
@@ -423,7 +450,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun saveTransaction(
         existingId: Long?,
-        amountMajor: Double,
+        amountMinor: Long,
         type: String,
         merchant: String,
         categoryId: String,
@@ -432,56 +459,59 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
         saveAsRule: Boolean = false,
         alwaysAsk: Boolean = false
     ) {
-        if (amountMajor <= 0.0) return
+        if (!MoneyMath.isValidTxAmountMinor(amountMinor)) return
+        if (!MoneyMath.isValidTxType(type)) return
         viewModelScope.launch {
-            val minor = (amountMajor * 100.0).roundToLong()
-            val cleanMerchant = merchant.trim().ifBlank { "Entry" }
-            if (existingId != null && existingId > 0L) {
-                val existing = transactions.value.firstOrNull { it.id == existingId }
-                if (existing != null) {
-                    repository.updateTransaction(
-                        existing.copy(
-                            amountMinor = minor,
-                            type = type,
-                            merchant = cleanMerchant,
-                            categoryId = categoryId,
-                            note = note.trim(),
-                            timestampMillis = timestampMillis,
-                            needsReview = false
+            txSaveMutex.withLock {
+                val cleanMerchant = merchant.trim().ifBlank { "Entry" }
+                if (existingId != null && existingId > 0L) {
+                    val existing = repository.getTransactionById(existingId)
+                    if (existing != null) {
+                        repository.updateTransaction(
+                            existing.copy(
+                                amountMinor = amountMinor,
+                                type = type,
+                                merchant = cleanMerchant,
+                                categoryId = categoryId,
+                                note = note.trim(),
+                                timestampMillis = timestampMillis,
+                                needsReview = false
+                            ),
+                            auditSource = "MANUAL_EDIT"
                         )
-                    )
-                    val pattern = existing.rawDescription.ifBlank { cleanMerchant }
-                    if (alwaysAsk) {
-                        repository.markContactVariablePurpose(
-                            rawPattern = pattern,
-                            displayMerchant = cleanMerchant,
-                            explanation = "Marked Always Ask in transaction editor",
-                            createdFrom = "MANUAL_EDIT",
-                            markExistingNeedsReview = false
-                        )
-                    } else if (saveAsRule) {
-                        val rawDir = if (type == TxType.INCOME) "CREDIT" else "DEBIT"
-                        repository.saveMerchantRuleAndApply(
-                            rawPattern = pattern,
-                            displayMerchant = cleanMerchant,
-                            categoryId = categoryId,
-                            targetTxType = type,
-                            explanation = "Learned from manual edit",
-                            createdFrom = "MANUAL_EDIT",
-                            directionFilter = rawDir
-                        )
+                        val pattern = existing.rawDescription.ifBlank { cleanMerchant }
+                        if (alwaysAsk) {
+                            repository.markContactVariablePurpose(
+                                rawPattern = pattern,
+                                displayMerchant = cleanMerchant,
+                                explanation = "Marked Always Ask in transaction editor",
+                                createdFrom = "MANUAL_EDIT",
+                                markExistingNeedsReview = false
+                            )
+                        } else if (saveAsRule) {
+                            val rawDir = if (type == TxType.INCOME) "CREDIT" else "DEBIT"
+                            repository.saveMerchantRuleAndApply(
+                                rawPattern = pattern,
+                                displayMerchant = cleanMerchant,
+                                categoryId = categoryId,
+                                targetTxType = type,
+                                explanation = "Learned from manual edit",
+                                createdFrom = "MANUAL_EDIT",
+                                directionFilter = rawDir
+                            )
+                        }
                     }
+                } else {
+                    repository.addTransaction(
+                        amountMinor = amountMinor,
+                        type = type,
+                        merchant = cleanMerchant,
+                        categoryId = categoryId,
+                        note = note.trim(),
+                        timestampMillis = timestampMillis,
+                        source = TxSource.MANUAL
+                    )
                 }
-            } else {
-                repository.addTransaction(
-                    amountMinor = minor,
-                    type = type,
-                    merchant = cleanMerchant,
-                    categoryId = categoryId,
-                    note = note.trim(),
-                    timestampMillis = timestampMillis,
-                    source = TxSource.MANUAL
-                )
             }
             if (type == TxType.EXPENSE) {
                 alertIngestion.evaluateMonthlyCapAlert()
@@ -531,7 +561,7 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     fun saveSubscription(
         existingId: Long?,
         name: String,
-        amountMajor: Double,
+        amountMinor: Long,
         billingCycle: String,
         customCycleDays: Int,
         isFreeTrial: Boolean,
@@ -543,27 +573,30 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     ) {
         val cleanName = name.trim()
         if (cleanName.isBlank()) return
+        if (!MoneyMath.isValidSubAmountMinor(amountMinor)) return
         viewModelScope.launch {
-            val existing = if (existingId != null && existingId > 0L) repository.getSubscriptionById(existingId) else null
-            val entity = SubscriptionEntity(
-                id = existing?.id ?: 0L,
-                name = cleanName,
-                amountMinor = (amountMajor.coerceAtLeast(0.0) * 100.0).roundToLong(),
-                billingCycle = billingCycle,
-                customCycleDays = customCycleDays.coerceIn(1, 365),
-                isFreeTrial = isFreeTrial,
-                trialEndMillis = if (isFreeTrial) (trialEndMillis ?: nextBillingMillis) else null,
-                nextBillingMillis = nextBillingMillis,
-                remindDaysBefore = remindDaysBefore.coerceIn(0, 30),
-                status = existing?.status ?: SubscriptionStatus.ACTIVE,
-                categoryId = existing?.categoryId ?: "subscriptions",
-                cancelUrl = cancelUrl.trim(),
-                notes = notes.trim(),
-                autoDetected = existing?.autoDetected ?: false,
-                lastNotifiedCycleMillis = 0L,
-                createdAt = existing?.createdAt ?: System.currentTimeMillis()
-            )
-            repository.upsertSubscription(entity)
+            subSaveMutex.withLock {
+                val existing = if (existingId != null && existingId > 0L) repository.getSubscriptionById(existingId) else null
+                val entity = SubscriptionEntity(
+                    id = existing?.id ?: 0L,
+                    name = cleanName,
+                    amountMinor = amountMinor,
+                    billingCycle = billingCycle,
+                    customCycleDays = customCycleDays.coerceIn(1, 365),
+                    isFreeTrial = isFreeTrial,
+                    trialEndMillis = if (isFreeTrial) (trialEndMillis ?: nextBillingMillis) else null,
+                    nextBillingMillis = nextBillingMillis,
+                    remindDaysBefore = remindDaysBefore.coerceIn(0, 30),
+                    status = existing?.status ?: SubscriptionStatus.ACTIVE,
+                    categoryId = existing?.categoryId ?: "subscriptions",
+                    cancelUrl = cancelUrl.trim(),
+                    notes = notes.trim(),
+                    autoDetected = existing?.autoDetected ?: false,
+                    lastNotifiedCycleMillis = 0L,
+                    createdAt = existing?.createdAt ?: System.currentTimeMillis()
+                )
+                repository.upsertSubscription(entity)
+            }
             SubscriptionReminderWorker.runImmediateCheck(app)
             maybeAutoBackup()
         }
@@ -598,21 +631,35 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun trackDetectedSubscription(candidate: DetectedSubscriptionCandidate) {
         viewModelScope.launch {
-            repository.upsertSubscription(
-                SubscriptionEntity(
-                    name = candidate.displayName,
-                    amountMinor = candidate.estimatedAmountMinor,
-                    billingCycle = candidate.billingCycle,
-                    nextBillingMillis = candidate.nextBillingMillis,
-                    remindDaysBefore = 2,
-                    status = SubscriptionStatus.ACTIVE,
-                    categoryId = "subscriptions",
-                    autoDetected = true
-                )
-            )
-            _syncState.value = SyncBannerState(message = "Now tracking ${candidate.displayName}.")
-            SubscriptionReminderWorker.runImmediateCheck(app)
-            maybeAutoBackup()
+            val added = subSaveMutex.withLock {
+                val normTarget = com.example.data.repository.LedgerRepository.normalizePattern(candidate.displayName)
+                val alreadyTracked = repository.getAllSubscriptionsOnce().any {
+                    it.status != SubscriptionStatus.CANCELLED &&
+                        com.example.data.repository.LedgerRepository.normalizePattern(it.name) == normTarget
+                }
+                if (alreadyTracked) {
+                    false
+                } else {
+                    repository.upsertSubscription(
+                        SubscriptionEntity(
+                            name = candidate.displayName,
+                            amountMinor = candidate.estimatedAmountMinor,
+                            billingCycle = candidate.billingCycle,
+                            nextBillingMillis = candidate.nextBillingMillis,
+                            remindDaysBefore = 2,
+                            status = SubscriptionStatus.ACTIVE,
+                            categoryId = "subscriptions",
+                            autoDetected = true
+                        )
+                    )
+                    true
+                }
+            }
+            if (added) {
+                _syncState.value = SyncBannerState(message = "Now tracking ${candidate.displayName}.")
+                SubscriptionReminderWorker.runImmediateCheck(app)
+                maybeAutoBackup()
+            }
         }
     }
 
@@ -1028,29 +1075,36 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun commitStagedImport() {
         viewModelScope.launch {
-            val staged = _importState.value.stagedRows
-            if (staged.isEmpty()) return@launch
-            var inserted = 0
-            var skipped = 0
-            staged.forEach { row ->
-                val id = repository.addTransaction(
-                    amountMinor = row.amountMinor,
-                    type = row.type,
-                    merchant = row.merchant,
-                    categoryId = row.categoryId,
-                    note = "Imported from ${row.source}",
-                    rawDescription = row.rawDescription,
-                    timestampMillis = row.timestampMillis,
-                    source = row.source,
-                    needsReview = row.needsClarification
+            if (!importCommitMutex.tryLock()) return@launch
+            try {
+                val staged = _importState.value.stagedRows
+                if (staged.isEmpty()) return@launch
+                var inserted = 0
+                var skipped = 0
+                repository.runInTransaction {
+                    staged.forEach { row ->
+                        val id = repository.addTransaction(
+                            amountMinor = row.amountMinor,
+                            type = row.type,
+                            merchant = row.merchant,
+                            categoryId = row.categoryId,
+                            note = "Imported from ${row.source}",
+                            rawDescription = row.rawDescription,
+                            timestampMillis = row.timestampMillis,
+                            source = row.source,
+                            needsReview = row.needsClarification
+                        )
+                        if (id > 0L) inserted++ else skipped++
+                    }
+                }
+                _importState.value = ImportWizardState(
+                    lastCommitSummary = "Imported $inserted transaction(s) ($skipped duplicate(s) skipped)."
                 )
-                if (id > 0L) inserted++ else skipped++
+                alertIngestion.evaluateMonthlyCapAlert()
+                maybeAutoBackup()
+            } finally {
+                importCommitMutex.unlock()
             }
-            _importState.value = ImportWizardState(
-                lastCommitSummary = "Imported $inserted transaction(s) ($skipped duplicate(s) skipped)."
-            )
-            alertIngestion.evaluateMonthlyCapAlert()
-            maybeAutoBackup()
         }
     }
 
@@ -1249,35 +1303,43 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     fun applyAgentAction(message: ChatMessageEntity) {
         val raw = message.proposedActionJson ?: return
         viewModelScope.launch {
-            val parsed = runCatching {
-                val obj = JSONObject(raw)
-                ProposedAgentAction(
-                    actionType = obj.getString("actionType"),
-                    summary = obj.getString("summary"),
-                    payload = obj.getJSONObject("payload")
-                )
-            }.getOrNull() ?: return@launch
+            agentActionMutex.withLock {
+                // Atomic DB compare-and-set guarantees double-tap / concurrent calls can never execute twice.
+                if (!repository.tryClaimChatActionApply(message.id)) return@withLock
+                val parsed = runCatching {
+                    val obj = JSONObject(raw)
+                    ProposedAgentAction(
+                        actionType = obj.getString("actionType"),
+                        summary = obj.getString("summary"),
+                        payload = obj.getJSONObject("payload")
+                    )
+                }.getOrNull()
+                if (parsed == null) {
+                    repository.updateChatActionState(message.id, applied = false, dismissed = false)
+                    return@withLock
+                }
 
-            val res = agentEngine.executeProposedAction(parsed)
-            res.onSuccess { execResult ->
-                repository.updateChatActionState(message.id, applied = true, dismissed = false)
-                repository.updateChatUndoSnapshot(message.id, execResult.undoSnapshotJson)
-                _syncState.value = SyncBannerState(message = execResult.summary)
+                val res = agentEngine.executeProposedAction(parsed)
+                res.onSuccess { execResult ->
+                    repository.updateChatUndoSnapshot(message.id, execResult.undoSnapshotJson)
+                    _syncState.value = SyncBannerState(message = execResult.summary)
 
-                val upperType = parsed.actionType.uppercase()
-                if (upperType == "WORKSPACE_RESET") {
-                    _lastDeletedTransaction.value = null
-                    _importState.value = ImportWizardState()
+                    val upperType = parsed.actionType.uppercase()
+                    if (upperType == "WORKSPACE_RESET") {
+                        _lastDeletedTransaction.value = null
+                        _importState.value = ImportWizardState()
+                    }
+                    if (upperType in setOf("SUBSCRIPTIONS", "WORKSPACE_RESET", "BATCH", "ADD_SUBSCRIPTION", "CANCEL_SUBSCRIPTION")) {
+                        SubscriptionReminderWorker.runImmediateCheck(app)
+                    }
+                    if (upperType in setOf("TRANSACTIONS", "SETTINGS", "BATCH", "ADD_TRANSACTION")) {
+                        alertIngestion.evaluateMonthlyCapAlert()
+                    }
+                    maybeAutoBackup()
+                }.onFailure { err ->
+                    repository.updateChatActionState(message.id, applied = false, dismissed = false)
+                    _syncState.value = SyncBannerState(message = err.localizedMessage ?: "Action failed", isError = true)
                 }
-                if (upperType in setOf("SUBSCRIPTIONS", "WORKSPACE_RESET", "BATCH", "ADD_SUBSCRIPTION", "CANCEL_SUBSCRIPTION")) {
-                    SubscriptionReminderWorker.runImmediateCheck(app)
-                }
-                if (upperType in setOf("TRANSACTIONS", "SETTINGS", "BATCH", "ADD_TRANSACTION")) {
-                    alertIngestion.evaluateMonthlyCapAlert()
-                }
-                maybeAutoBackup()
-            }.onFailure { err ->
-                _syncState.value = SyncBannerState(message = err.localizedMessage ?: "Action failed", isError = true)
             }
         }
     }
@@ -1285,16 +1347,19 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     fun undoAgentAction(message: ChatMessageEntity) {
         val snapshot = message.undoSnapshotJson ?: return
         viewModelScope.launch {
-            agentEngine.undoExecutedAction(snapshot).onSuccess { msg ->
-                repository.updateChatActionState(message.id, applied = false, dismissed = false)
-                repository.updateChatUndoSnapshot(message.id, null)
-                _syncState.value = SyncBannerState(message = "Undone: $msg")
-                maybeAutoBackup()
-            }.onFailure { err ->
-                _syncState.value = SyncBannerState(
-                    message = err.localizedMessage ?: "Could not undo action",
-                    isError = true
-                )
+            agentActionMutex.withLock {
+                if (!repository.tryClaimChatActionUndo(message.id)) return@withLock
+                agentEngine.undoExecutedAction(snapshot).onSuccess { msg ->
+                    repository.updateChatUndoSnapshot(message.id, null)
+                    _syncState.value = SyncBannerState(message = "Undone: $msg")
+                    maybeAutoBackup()
+                }.onFailure { err ->
+                    repository.updateChatActionState(message.id, applied = true, dismissed = false)
+                    _syncState.value = SyncBannerState(
+                        message = err.localizedMessage ?: "Could not undo action",
+                        isError = true
+                    )
+                }
             }
         }
     }
@@ -1374,9 +1439,9 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     fun setNotifyUpdates(enabled: Boolean) = updateSettings { it.copy(notifyUpdates = enabled) }
     fun setNotifyReviewDigest(enabled: Boolean) = updateSettings { it.copy(notifyReviewDigest = enabled) }
 
-    fun setMonthlyCap(capMajor: Double) {
-        if (capMajor <= 0.0) return
-        updateSettings { it.copy(monthlyCapMinor = (capMajor * 100.0).roundToLong()) }
+    fun setMonthlyCapMinor(capMinor: Long) {
+        if (!com.example.data.MoneyMath.isValidTxAmountMinor(capMinor)) return
+        updateSettings { it.copy(monthlyCapMinor = capMinor) }
     }
 
     fun setCurrencySymbol(symbol: String) {
@@ -1639,40 +1704,50 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun pushServerBackup() {
         viewModelScope.launch {
-            val s = settingsRepo.getSettingsOnce()
-            if (s.accountNumber16.length != 16) {
-                _syncState.value = SyncBannerState(message = "Sign in or create an account first.", isError = true)
-                return@launch
-            }
-            _syncState.value = SyncBannerState(isBusy = true, message = "Backing up...")
-            val json = repository.exportFullBackupJson()
-            serverClient.pushBackup(AppSettings.DEFAULT_SERVER_URL, s.accountNumber16, json).onSuccess { updatedAt ->
-                settingsRepo.update { it.copy(lastServerSyncMillis = updatedAt, lastBackupError = "") }
-                _syncState.value = SyncBannerState(message = "Backup complete.")
-            }.onFailure { err ->
-                val reason = err.localizedMessage ?: "Backup failed"
-                settingsRepo.update { it.copy(lastBackupError = reason) }
-                _syncState.value = SyncBannerState(message = reason, isError = true)
+            backupMutex.withLock {
+                val s = settingsRepo.getSettingsOnce()
+                if (s.accountNumber16.length != 16) {
+                    _syncState.value = SyncBannerState(message = "Sign in or create an account first.", isError = true)
+                    return@withLock
+                }
+                _syncState.value = SyncBannerState(isBusy = true, message = "Backing up...")
+                val json = repository.exportFullBackupJson()
+                serverClient.pushBackup(
+                    serverUrl = AppSettings.DEFAULT_SERVER_URL,
+                    accountNumber16 = s.accountNumber16,
+                    snapshotJson = json,
+                    expectedUpdatedAt = s.lastServerSyncMillis.takeIf { it > 0L }
+                ).onSuccess { updatedAt ->
+                    settingsRepo.update { it.copy(lastServerSyncMillis = updatedAt, lastBackupError = "") }
+                    _syncState.value = SyncBannerState(message = "Backup complete.")
+                }.onFailure { err ->
+                    val reason = err.localizedMessage ?: "Backup failed"
+                    settingsRepo.update { it.copy(lastBackupError = reason) }
+                    _syncState.value = SyncBannerState(message = reason, isError = true)
+                }
             }
         }
     }
 
     fun pullServerBackup() {
         viewModelScope.launch {
-            val s = settingsRepo.getSettingsOnce()
-            if (s.accountNumber16.length != 16) {
-                _syncState.value = SyncBannerState(message = "Sign in first.", isError = true)
-                return@launch
-            }
-            _syncState.value = SyncBannerState(isBusy = true, message = "Restoring backup...")
-            serverClient.pullBackup(AppSettings.DEFAULT_SERVER_URL, s.accountNumber16).onSuccess { json ->
-                val summary = repository.importFullBackupJson(json)
-                settingsRepo.update { it.copy(lastServerSyncMillis = System.currentTimeMillis(), lastBackupError = "") }
-                _syncState.value = SyncBannerState(
-                    message = "Restored ${summary.transactionsImported} transactions & ${summary.rulesRestored} rules."
-                )
-            }.onFailure { err ->
-                _syncState.value = SyncBannerState(message = err.localizedMessage ?: "Restore failed", isError = true)
+            backupMutex.withLock {
+                val s = settingsRepo.getSettingsOnce()
+                if (s.accountNumber16.length != 16) {
+                    _syncState.value = SyncBannerState(message = "Sign in first.", isError = true)
+                    return@withLock
+                }
+                _syncState.value = SyncBannerState(isBusy = true, message = "Restoring backup...")
+                serverClient.pullBackupWithMeta(AppSettings.DEFAULT_SERVER_URL, s.accountNumber16).onSuccess { pulled ->
+                    val summary = repository.importFullBackupJson(pulled.json)
+                    val syncedAt = pulled.updatedAt ?: System.currentTimeMillis()
+                    settingsRepo.update { it.copy(lastServerSyncMillis = syncedAt, lastBackupError = "") }
+                    _syncState.value = SyncBannerState(
+                        message = "Restored ${summary.transactionsImported} transactions & ${summary.rulesRestored} rules."
+                    )
+                }.onFailure { err ->
+                    _syncState.value = SyncBannerState(message = err.localizedMessage ?: "Restore failed", isError = true)
+                }
             }
         }
     }
@@ -1683,26 +1758,36 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private suspend fun maybeAutoBackup() {
-        val s = settingsRepo.getSettingsOnce()
-        if (s.autoBackupEnabled && s.accountNumber16.length == 16) {
-            runCatching {
-                val json = repository.exportFullBackupJson()
-                serverClient.pushBackup(AppSettings.DEFAULT_SERVER_URL, s.accountNumber16, json).onSuccess { ts ->
-                    settingsRepo.update { it.copy(lastServerSyncMillis = ts, lastBackupError = "") }
+        if (!backupMutex.tryLock()) return
+        try {
+            val s = settingsRepo.getSettingsOnce()
+            if (s.autoBackupEnabled && s.accountNumber16.length == 16) {
+                runCatching {
+                    val json = repository.exportFullBackupJson()
+                    serverClient.pushBackup(
+                        serverUrl = AppSettings.DEFAULT_SERVER_URL,
+                        accountNumber16 = s.accountNumber16,
+                        snapshotJson = json,
+                        expectedUpdatedAt = s.lastServerSyncMillis.takeIf { it > 0L }
+                    ).onSuccess { ts ->
+                        settingsRepo.update { it.copy(lastServerSyncMillis = ts, lastBackupError = "") }
+                    }.onFailure { err ->
+                        val msg = err.localizedMessage ?: "Auto-backup could not reach server"
+                        settingsRepo.update { it.copy(lastBackupError = msg) }
+                        if (s.notifyReviewDigest) {
+                            notificationCenter.postBackupFailedAlert(msg)
+                        }
+                    }
                 }.onFailure { err ->
-                    val msg = err.localizedMessage ?: "Auto-backup could not reach server"
+                    val msg = err.localizedMessage ?: "Auto-backup error"
                     settingsRepo.update { it.copy(lastBackupError = msg) }
                     if (s.notifyReviewDigest) {
                         notificationCenter.postBackupFailedAlert(msg)
                     }
                 }
-            }.onFailure { err ->
-                val msg = err.localizedMessage ?: "Auto-backup error"
-                settingsRepo.update { it.copy(lastBackupError = msg) }
-                if (s.notifyReviewDigest) {
-                    notificationCenter.postBackupFailedAlert(msg)
-                }
             }
+        } finally {
+            backupMutex.unlock()
         }
     }
 

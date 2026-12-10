@@ -722,7 +722,7 @@ internal fun BudgetCaptureSubScreen(
 ) {
     val context = LocalContext.current
     var capInput by remember(settings.monthlyCapMinor) {
-        mutableStateOf(String.format(Locale.US, "%.0f", settings.monthlyCapMinor / 100.0))
+        mutableStateOf(com.example.data.MoneyMath.formatMinorEditable(settings.monthlyCapMinor))
     }
     var capError by remember { mutableStateOf(false) }
     val capShake = rememberShakeController()
@@ -768,10 +768,10 @@ internal fun BudgetCaptureSubScreen(
                     )
                     Button(
                         onClick = {
-                            val parsed = capInput.toDoubleOrNull()?.takeIf { it > 0.0 }
-                            if (parsed != null) {
+                            val parsedMinor = com.example.data.MoneyMath.parseMajorToMinor(capInput, allowZero = false)
+                            if (parsedMinor != null) {
                                 capError = false
-                                viewModel.setMonthlyCap(parsed)
+                                viewModel.setMonthlyCapMinor(parsedMinor)
                                 Toast.makeText(context, "Monthly cap updated", Toast.LENGTH_SHORT).show()
                             } else {
                                 capError = true

@@ -112,16 +112,8 @@ fun categoryIcon(iconKey: String): ImageVector = when (iconKey) {
     else -> Icons.Filled.Label
 }
 
-fun formatMoney(minor: Long, currency: String, showPlus: Boolean = false): String {
-    val negative = minor < 0
-    val absMajor = kotlin.math.abs(minor) / 100.0
-    val formatted = String.format(Locale.US, "%,.2f", absMajor)
-    return when {
-        negative -> "-$currency$formatted"
-        showPlus -> "+$currency$formatted"
-        else -> "$currency$formatted"
-    }
-}
+fun formatMoney(minor: Long, currency: String, showPlus: Boolean = false): String =
+    com.example.data.MoneyMath.formatMinorCurrency(minor, currency, showPlus)
 
 @Composable
 fun incomeColor(): Color {

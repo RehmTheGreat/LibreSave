@@ -446,12 +446,11 @@ class LibreSaveNotificationCenter(
     }
 
     private fun formatMoneyShort(amountMinor: Long, symbol: String): String {
-        val major = abs(amountMinor) / 100.0
-        val fmt = NumberFormat.getNumberInstance(Locale.US).apply {
-            minimumFractionDigits = if (abs(amountMinor) % 100L == 0L) 0 else 2
-            maximumFractionDigits = 2
-        }
-        return "$symbol${fmt.format(major)}"
+        val full = com.example.data.MoneyMath.formatMinorCurrency(
+            minor = if (amountMinor == Long.MIN_VALUE) Long.MAX_VALUE else abs(amountMinor),
+            currency = symbol
+        )
+        return if (full.endsWith(".00")) full.dropLast(3) else full
     }
 
     companion object {

@@ -808,10 +808,10 @@ fun LedgerScreen(
             categories = categories,
             currency = currency,
             onDismiss = { showEntrySheet = false },
-            onSave = { amount, type, merchant, catId, note, ts, saveRule, alwaysAsk ->
+            onSave = { amountMinor, type, merchant, catId, note, ts, saveRule, alwaysAsk ->
                 viewModel.saveTransaction(
                     existingId = editingTx?.id,
-                    amountMajor = amount,
+                    amountMinor = amountMinor,
                     type = type,
                     merchant = merchant,
                     categoryId = catId,
@@ -835,11 +835,11 @@ fun LedgerScreen(
             existing = editingSub,
             currency = currency,
             onDismiss = { showSubSheet = false },
-            onSave = { name, amt, cycle, customDays, isTrial, trialEnd, nextBill, remindDays, url, notes ->
+            onSave = { name, amountMinor, cycle, customDays, isTrial, trialEnd, nextBill, remindDays, url, notes ->
                 viewModel.saveSubscription(
                     existingId = editingSub?.id,
                     name = name,
-                    amountMajor = amt,
+                    amountMinor = amountMinor,
                     billingCycle = cycle,
                     customCycleDays = customDays,
                     isFreeTrial = isTrial,
@@ -867,8 +867,8 @@ fun LedgerScreen(
             currentCapMinor = settings.monthlyCapMinor,
             currency = currency,
             onDismiss = { showCapDialog = false },
-            onConfirm = { newCap ->
-                viewModel.setMonthlyCap(newCap)
+            onConfirm = { newCapMinor ->
+                viewModel.setMonthlyCapMinor(newCapMinor)
                 showCapDialog = false
             }
         )
@@ -1104,14 +1104,14 @@ private fun TransactionEditorSheet(
     categories: List<CategoryEntity>,
     currency: String,
     onDismiss: () -> Unit,
-    onSave: (Double, String, String, String, String, Long, Boolean, Boolean) -> Unit,
+    onSave: (Long, String, String, String, String, Long, Boolean, Boolean) -> Unit,
     onDelete: (Long) -> Unit,
     onRequestNewCategory: () -> Unit
 ) {
     var txType by remember { mutableStateOf(existing?.type ?: defaultType) }
     var amountText by remember {
         mutableStateOf(
-            if (existing != null) String.format(Locale.US, "%.2f", existing.amountMinor / 100.0) else ""
+            if (existing != null) com.example.data.MoneyMath.formatMinorDecimal(existing.amountMinor) else ""
         )
     }
     var amountError by remember { mutableStateOf(false) }
@@ -1382,14 +1382,14 @@ private fun TransactionEditorSheet(
 
             TactileButton(
                 onClick = {
-                    val amt = amountText.toDoubleOrNull()
-                    if (amt == null || amt <= 0.0) {
+                    val amtMinor = com.example.data.MoneyMath.parseMajorToMinor(amountText, allowZero = false)
+                    if (amtMinor == null) {
                         amountError = true
                         shakeController.shake()
                         return@TactileButton
                     }
                     onSave(
-                        amt,
+                        amtMinor,
                         txType,
                         merchant.ifBlank { filteredCats.firstOrNull { it.id == selectedCatId }?.name ?: "Entry" },
                         selectedCatId,
@@ -1411,13 +1411,17 @@ private fun TransactionEditorSheet(
     }
 
     if (showDatePicker) {
-        val pickerState = rememberDatePickerState(initialSelectedDateMillis = timestampMillis)
+        val pickerState = rememberDatePickerState(
+            initialSelectedDateMillis = com.example.data.MoneyMath.localMillisToUtcDatePickerMillis(timestampMillis)
+        )
         DatePickerDialog(
             onDismissRequest = { showDatePicker = false },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        pickerState.selectedDateMillis?.let { timestampMillis = it }
+                        pickerState.selectedDateMillis?.let {
+                            timestampMillis = com.example.data.MoneyMath.utcDatePickerMillisToLocalNoon(it)
+                        }
                         showDatePicker = false
                     }
                 ) { Text("OK") }
@@ -1436,9 +1440,9 @@ private fun MonthlyCapDialog(
     currentCapMinor: Long,
     currency: String,
     onDismiss: () -> Unit,
-    onConfirm: (Double) -> Unit
+    onConfirm: (Long) -> Unit
 ) {
-    var text by remember { mutableStateOf(String.format(Locale.US, "%.0f", currentCapMinor / 100.0)) }
+    var text by remember { mutableStateOf(com.example.data.MoneyMath.formatMinorEditable(currentCapMinor)) }
     var isError by remember { mutableStateOf(false) }
     val shakeController = rememberShakeController()
 
@@ -1464,12 +1468,12 @@ private fun MonthlyCapDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val value = text.toDoubleOrNull()
-                    if (value == null || value <= 0.0) {
+                    val valueMinor = com.example.data.MoneyMath.parseMajorToMinor(text, allowZero = false)
+                    if (valueMinor == null) {
                         isError = true
                         shakeController.shake()
                     } else {
-                        onConfirm(value)
+                        onConfirm(valueMinor)
                     }
                 }
             ) {

@@ -15,6 +15,16 @@ data class ServerAccountInfo(
     val backupSizeBytes: Long
 )
 
+data class PulledBackup(
+    val json: String,
+    val updatedAt: Long?
+)
+
+class BackupConflictException(
+    message: String,
+    val serverUpdatedAt: Long?
+) : IllegalStateException(message)
+
 class ServerBackupClient {
 
     private val client = OkHttpClient.Builder()
@@ -27,8 +37,9 @@ class ServerBackupClient {
 
     private fun cleanBaseUrl(rawUrl: String): String {
         val trimmed = rawUrl.trim().trimEnd('/')
-        require(trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
-            "Server URL must start with https:// or http://"
+        val isLocal = trimmed.startsWith("http://127.0.0.1") || trimmed.startsWith("http://localhost")
+        require(trimmed.startsWith("https://") || isLocal) {
+            "Backup server must use HTTPS."
         }
         return trimmed
     }
@@ -41,7 +52,7 @@ class ServerBackupClient {
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) error("HTTP ${resp.code}: $body")
                 val json = JSONObject(body)
-                "Connected (v${json.optString("version", "1.0")})"
+                "Connected (v${json.optString("version", "1.1")})"
             }
         }
     }
@@ -99,23 +110,36 @@ class ServerBackupClient {
 
     /**
      * Uploads the full unencrypted JSON snapshot directly to the self-hosted server for reliable recovery.
+     * Sends [expectedUpdatedAt] via `X-Expected-Updated-At` so stale devices get HTTP 409 Conflict
+     * instead of silently overwriting a newer backup from another device.
      */
     suspend fun pushBackup(
         serverUrl: String,
         accountNumber16: String,
-        snapshotJson: String
+        snapshotJson: String,
+        expectedUpdatedAt: Long? = null
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
             val base = cleanBaseUrl(serverUrl)
             val digits = accountNumber16.filter { it.isDigit() }
             require(digits.length == 16) { "Enter or create a 16-digit account first." }
-            val request = Request.Builder()
+            val builder = Request.Builder()
                 .url("$base/v1/backup")
                 .header("Authorization", "Bearer $digits")
                 .put(snapshotJson.toRequestBody(jsonMediaType))
-                .build()
-            client.newCall(request).execute().use { resp ->
+            if (expectedUpdatedAt != null && expectedUpdatedAt > 0L) {
+                builder.header("X-Expected-Updated-At", expectedUpdatedAt.toString())
+            }
+            client.newCall(builder.build()).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
+                if (resp.code == 409) {
+                    val serverTs = runCatching { JSONObject(body).optLong("server_updated_at", -1L) }
+                        .getOrNull()?.takeIf { it > 0L }
+                    throw BackupConflictException(
+                        message = "A newer backup exists on the server. Restore first so you don't lose changes from another device.",
+                        serverUpdatedAt = serverTs
+                    )
+                }
                 if (!resp.isSuccessful) error("Backup upload failed (HTTP ${resp.code}): $body")
                 val json = JSONObject(body)
                 json.optLong("updated_at", System.currentTimeMillis())
@@ -124,9 +148,9 @@ class ServerBackupClient {
     }
 
     /**
-     * Downloads the full unencrypted JSON snapshot from the self-hosted server.
+     * Downloads the full unencrypted JSON snapshot and its server version timestamp.
      */
-    suspend fun pullBackup(serverUrl: String, accountNumber16: String): Result<String> =
+    suspend fun pullBackupWithMeta(serverUrl: String, accountNumber16: String): Result<PulledBackup> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val base = cleanBaseUrl(serverUrl)
@@ -141,10 +165,17 @@ class ServerBackupClient {
                     val body = resp.body?.string().orEmpty()
                     if (resp.code == 404) error("No backup saved on server for this account yet.")
                     if (!resp.isSuccessful) error("Restore failed (HTTP ${resp.code}): $body")
-                    body
+                    val serverTs = resp.header("X-Backup-Updated-At")?.toLongOrNull()
+                    PulledBackup(json = body, updatedAt = serverTs)
                 }
             }
         }
+
+    /**
+     * Downloads the full unencrypted JSON snapshot from the self-hosted server.
+     */
+    suspend fun pullBackup(serverUrl: String, accountNumber16: String): Result<String> =
+        pullBackupWithMeta(serverUrl, accountNumber16).map { it.json }
 
     companion object {
         fun format16Digits(raw: String): String {

@@ -18,8 +18,8 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import com.example.data.MoneyMath
 import kotlin.math.abs
-import kotlin.math.roundToLong
 
 data class ProposedAgentAction(
     val actionType: String,
@@ -644,8 +644,7 @@ Respond ONLY with a raw JSON array (no markdown fences):
             val arr = extractJsonArray(res.text) ?: return@forEachIndexed
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val amt = abs(o.optDouble("amount", 0.0))
-                if (amt <= 0.0) continue
+                val amountMinor = MoneyMath.parseJsonAmountToMinor(o, "amount", allowZero = false) ?: continue
                 val merchant = o.optString("merchant", "Statement Item").trim().ifBlank { "Statement Item" }
                 val raw = o.optString("raw", merchant).trim().ifBlank { merchant }
                 val rawType = o.optString("type", TxType.EXPENSE).uppercase(Locale.US)
@@ -669,7 +668,7 @@ Respond ONLY with a raw JSON array (no markdown fences):
                     StagedTransaction(
                         tempId = "csv_ai_${chunkIdx}_${i}_${System.nanoTime()}",
                         timestampMillis = ts,
-                        amountMinor = (amt * 100.0).roundToLong(),
+                        amountMinor = amountMinor,
                         type = finalType,
                         merchant = merchant,
                         rawDescription = raw,
@@ -719,8 +718,7 @@ Respond ONLY with a raw JSON array (no markdown fences):
         val result = mutableListOf<StagedTransaction>()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            val amt = abs(o.optDouble("amount", 0.0))
-            if (amt <= 0.0) continue
+            val amountMinor = MoneyMath.parseJsonAmountToMinor(o, "amount", allowZero = false) ?: continue
             val merchant = o.optString("merchant", "Statement Item").trim().ifBlank { "Statement Item" }
             val raw = o.optString("raw", merchant).trim()
             val rawType = o.optString("type", TxType.EXPENSE).uppercase(Locale.US)
@@ -741,7 +739,7 @@ Respond ONLY with a raw JSON array (no markdown fences):
                 StagedTransaction(
                     tempId = "pdf_ai_${i}_${System.nanoTime()}",
                     timestampMillis = ts,
-                    amountMinor = (amt * 100.0).roundToLong(),
+                    amountMinor = amountMinor,
                     type = finalType,
                     merchant = merchant,
                     rawDescription = raw,
@@ -765,7 +763,7 @@ Respond ONLY with a raw JSON array (no markdown fences):
 
     companion object {
         fun formatMinor(minor: Long): String =
-            String.format(Locale.US, "%,.2f", minor / 100.0)
+            MoneyMath.formatMinorCurrency(minor, "")
 
         /**
          * Strips complete and in-progress `<<<ACTION...` blocks from streaming text so the chat UI

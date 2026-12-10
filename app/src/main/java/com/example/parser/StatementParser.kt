@@ -20,8 +20,8 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
 import java.util.zip.Inflater
+import com.example.data.MoneyMath
 import kotlin.math.abs
-import kotlin.math.roundToLong
 
 data class StagedTransaction(
     val tempId: String,
@@ -85,7 +85,7 @@ object StatementParser {
     )
 
     private data class ParsedMoney(
-        val signedValue: Double,
+        val signedMinor: Long,
         val explicitDirection: String? // "DEBIT", "CREDIT", or null
     )
 
@@ -201,7 +201,7 @@ object StatementParser {
         val preferDayFirst = inferDayFirstOrder(dataRows, colMap.dateIdx)
         // If single amount column contains negative debits, positive rows are credits/income
         val fileUsesSignedNegatives = colMap.amountIdx >= 0 && dataRows.any { row ->
-            parseSmartMoney(row.getOrNull(colMap.amountIdx).orEmpty()).signedValue < 0.0
+            parseSmartMoney(row.getOrNull(colMap.amountIdx).orEmpty()).signedMinor < 0L
         }
 
         val staged = mutableListOf<StagedTransaction>()
@@ -238,19 +238,19 @@ object StatementParser {
             if (colMap.debitIdx >= 0 || colMap.creditIdx >= 0) {
                 val debitRaw = if (colMap.debitIdx >= 0) cols.getOrNull(colMap.debitIdx).orEmpty() else ""
                 val creditRaw = if (colMap.creditIdx >= 0) cols.getOrNull(colMap.creditIdx).orEmpty() else ""
-                val debitVal = abs(parseSmartMoney(debitRaw).signedValue)
-                val creditVal = abs(parseSmartMoney(creditRaw).signedValue)
+                val debitMinor = abs(parseSmartMoney(debitRaw).signedMinor)
+                val creditMinor = abs(parseSmartMoney(creditRaw).signedMinor)
                 when {
-                    debitVal > 0.0001 && creditVal <= 0.0001 -> {
-                        amountMinor = (debitVal * 100.0).roundToLong()
+                    debitMinor > 0L && creditMinor == 0L -> {
+                        amountMinor = debitMinor
                         rawDirection = TxType.EXPENSE
                     }
-                    creditVal > 0.0001 && debitVal <= 0.0001 -> {
-                        amountMinor = (creditVal * 100.0).roundToLong()
+                    creditMinor > 0L && debitMinor == 0L -> {
+                        amountMinor = creditMinor
                         rawDirection = TxType.INCOME
                     }
-                    debitVal > 0.0001 -> {
-                        amountMinor = (debitVal * 100.0).roundToLong()
+                    debitMinor > 0L -> {
+                        amountMinor = debitMinor
                         rawDirection = TxType.EXPENSE
                     }
                 }
@@ -259,8 +259,9 @@ object StatementParser {
             if (amountMinor <= 0L && colMap.amountIdx >= 0) {
                 val rawAmt = cols.getOrNull(colMap.amountIdx).orEmpty().trim()
                 val parsedMoney = parseSmartMoney(rawAmt)
-                if (abs(parsedMoney.signedValue) > 0.0001) {
-                    amountMinor = (abs(parsedMoney.signedValue) * 100.0).roundToLong()
+                val magMinor = abs(parsedMoney.signedMinor)
+                if (magMinor > 0L) {
+                    amountMinor = magMinor
                     val explicitTypeCell = cols.getOrNull(colMap.typeIdx).orEmpty().lowercase(Locale.US).trim()
                     rawDirection = resolveDirection(
                         explicitTypeCell = explicitTypeCell,
@@ -272,17 +273,17 @@ object StatementParser {
                 }
             }
 
-            if (amountMinor <= 0L) return@forEachIndexed
+            if (!MoneyMath.isValidTxAmountMinor(amountMinor)) return@forEachIndexed
             val finalDesc = rawDesc.ifBlank { "Bank Transaction" }
-            val ts = parseDateMillis(rawDate, preferDayFirst)
+            val parsedDate = parseDateResult(rawDate, preferDayFirst)
             val cleanMerchant = cleanMerchantLabel(finalDesc)
             val decision = BankAlertParser.classifyIntelligently(cleanMerchant, finalDesc, rawDirection)
-            val cryptic = decision.needsReview || decision.categoryId == "other" || isCrypticDescription(finalDesc)
+            val cryptic = parsedDate.fallbackUsed || decision.needsReview || decision.categoryId == "other" || isCrypticDescription(finalDesc)
 
             staged.add(
                 StagedTransaction(
                     tempId = "csv_${idx}_${System.nanoTime()}",
-                    timestampMillis = ts,
+                    timestampMillis = parsedDate.millis,
                     amountMinor = amountMinor,
                     type = decision.type,
                     merchant = cleanMerchant,
@@ -311,10 +312,10 @@ object StatementParser {
             "dr" in tokens || "d" in tokens || "debit" in tokens || "withdrawal" in tokens || "outflow" in tokens || "out" in tokens || "expense" in tokens -> TxType.EXPENSE
             parsedMoney.explicitDirection == "CREDIT" -> TxType.INCOME
             parsedMoney.explicitDirection == "DEBIT" -> TxType.EXPENSE
-            parsedMoney.signedValue < 0.0 -> TxType.EXPENSE
+            parsedMoney.signedMinor < 0L -> TxType.EXPENSE
             rawAmt.trim().startsWith("+") -> TxType.INCOME
-            fileUsesSignedNegatives && parsedMoney.signedValue > 0.0 -> TxType.INCOME
-            parsedMoney.signedValue > 0.0 && explicitTypeCell.isBlank() -> {
+            fileUsesSignedNegatives && parsedMoney.signedMinor > 0L -> TxType.INCOME
+            parsedMoney.signedMinor > 0L && explicitTypeCell.isBlank() -> {
                 val lowerDesc = rawDesc.lowercase(Locale.US)
                 if (listOf("salary", "payroll", "refund", "cashback", "deposit", "received from", "credit ", "cr ", "payout", "upwork", "fiverr").any { lowerDesc.contains(it) }) {
                     TxType.INCOME
@@ -463,7 +464,7 @@ object StatementParser {
             if (typeIdx >= 0) score += 2
             // Bonus if row directly below looks like real data (has numeric money value)
             val nextRow = rows.getOrNull(r + 1)
-            if (nextRow != null && nextRow.any { abs(parseSmartMoney(it).signedValue) > 0.0 }) {
+            if (nextRow != null && nextRow.any { abs(parseSmartMoney(it).signedMinor) > 0L }) {
                 score += 2
             }
 
@@ -552,8 +553,8 @@ object StatementParser {
                 val c0 = moneyCols[0].first
                 val c1 = moneyCols[1].first
                 val mutuallyExclusive = sample.count { r ->
-                    val a = abs(parseSmartMoney(r.getOrNull(c0).orEmpty()).signedValue) > 0.0
-                    val b = abs(parseSmartMoney(r.getOrNull(c1).orEmpty()).signedValue) > 0.0
+                    val a = abs(parseSmartMoney(r.getOrNull(c0).orEmpty()).signedMinor) > 0L
+                    val b = abs(parseSmartMoney(r.getOrNull(c1).orEmpty()).signedMinor) > 0L
                     a xor b
                 }
                 if (mutuallyExclusive >= (sample.size * 0.6).toInt()) {
@@ -613,7 +614,7 @@ object StatementParser {
     private fun parseSmartMoney(raw: String): ParsedMoney {
         val trimmed = raw.trim()
         if (trimmed.isBlank() || trimmed == "-" || trimmed == "--" || trimmed.equals("nil", ignoreCase = true)) {
-            return ParsedMoney(0.0, null)
+            return ParsedMoney(0L, null)
         }
 
         val upper = trimmed.uppercase(Locale.US)
@@ -636,12 +637,12 @@ object StatementParser {
 
         // Keep only digits, dots, commas
         numStr = numStr.replace(Regex("""[^0-9.,]"""), "")
-        if (numStr.isBlank()) return ParsedMoney(0.0, explicitDir)
+        if (numStr.isBlank()) return ParsedMoney(0L, explicitDir)
 
         val normalizedNumber = normalizeDecimalSeparators(numStr)
-        val mag = normalizedNumber.toDoubleOrNull() ?: 0.0
+        val magMinor = MoneyMath.parseMajorToMinor(normalizedNumber, allowZero = true) ?: return ParsedMoney(0L, explicitDir)
         val negative = isParenNeg || isLeadingMinus || isTrailingMinus
-        return ParsedMoney(if (negative) -mag else mag, explicitDir)
+        return ParsedMoney(if (negative) -magMinor else magMinor, explicitDir)
     }
 
     /**
@@ -673,14 +674,16 @@ object StatementParser {
         }
     }
 
-    private fun parseDateMillis(raw: String, preferDayFirst: Boolean): Long {
+    private data class ParsedDate(val millis: Long, val fallbackUsed: Boolean)
+
+    private fun parseDateResult(raw: String, preferDayFirst: Boolean): ParsedDate {
         val clean = raw.trim()
             .replace(Regex("""(\d+)(st|nd|rd|th)\b""", RegexOption.IGNORE_CASE), "$1")
             .replace("T", " ")
             .replace("Z", "")
             .replace(Regex("""\s+"""), " ")
             .trim()
-        if (clean.isBlank()) return System.currentTimeMillis()
+        if (clean.isBlank()) return ParsedDate(System.currentTimeMillis(), fallbackUsed = true)
 
         // Excel serial date (e.g. 45678)
         clean.toDoubleOrNull()?.let { serial ->
@@ -689,7 +692,7 @@ object StatementParser {
                     set(1899, Calendar.DECEMBER, 30, 12, 0, 0)
                     add(Calendar.DAY_OF_YEAR, serial.toInt())
                 }
-                return cal.timeInMillis
+                return ParsedDate(cal.timeInMillis, fallbackUsed = false)
             }
         }
 
@@ -744,16 +747,16 @@ object StatementParser {
         for (pat in patterns) {
             val fmt = SimpleDateFormat(pat, Locale.US).apply { isLenient = false }
             val parsed = runCatching { fmt.parse(clean)?.time }.getOrNull()
-            if (parsed != null) return parsed
+            if (parsed != null) return ParsedDate(parsed, fallbackUsed = false)
         }
-        // Final lenient pass stripping trailing time if present
+        // Strict date-only pass stripping trailing time if present (still non-lenient so Feb 31 is rejected)
         val dateOnly = clean.substringBefore(" ")
         for (pat in listOf("yyyy-MM-dd", if (preferDayFirst) "dd/MM/yyyy" else "MM/dd/yyyy", "dd-MM-yyyy", "dd-MMM-yyyy", "dd/MM/yy")) {
-            val fmt = SimpleDateFormat(pat, Locale.US).apply { isLenient = true }
+            val fmt = SimpleDateFormat(pat, Locale.US).apply { isLenient = false }
             val parsed = runCatching { fmt.parse(dateOnly)?.time }.getOrNull()
-            if (parsed != null) return parsed
+            if (parsed != null) return ParsedDate(parsed, fallbackUsed = false)
         }
-        return System.currentTimeMillis()
+        return ParsedDate(System.currentTimeMillis(), fallbackUsed = true)
     }
 
     /**
@@ -869,21 +872,23 @@ object StatementParser {
             val amtStr = m.groupValues[3]
             val flag = m.groupValues[4].lowercase(Locale.US)
             val parsed = parseSmartMoney(amtStr)
-            if (abs(parsed.signedValue) <= 0.0001) return@forEachIndexed
+            val magMinor = abs(parsed.signedMinor)
+            if (!MoneyMath.isValidTxAmountMinor(magMinor)) return@forEachIndexed
             val rawDir = when {
                 flag.contains("cr") -> TxType.INCOME
                 flag.contains("dr") -> TxType.EXPENSE
-                parsed.signedValue > 0.0 && amtStr.trim().startsWith("+") -> TxType.INCOME
+                parsed.signedMinor > 0L && amtStr.trim().startsWith("+") -> TxType.INCOME
                 else -> if (desc.contains("salary", ignoreCase = true) || desc.contains("deposit", ignoreCase = true) || desc.contains("credit", ignoreCase = true)) TxType.INCOME else TxType.EXPENSE
             }
             val cleanMerchant = cleanMerchantLabel(desc)
             val decision = BankAlertParser.classifyIntelligently(cleanMerchant, desc, rawDir)
-            val cryptic = decision.needsReview || decision.categoryId == "other" || isCrypticDescription(desc)
+            val parsedDate = parseDateResult(dateStr, preferDayFirst = true)
+            val cryptic = parsedDate.fallbackUsed || decision.needsReview || decision.categoryId == "other" || isCrypticDescription(desc)
             result.add(
                 StagedTransaction(
                     tempId = "pdf_${idx}_${System.nanoTime()}",
-                    timestampMillis = parseDateMillis(dateStr, preferDayFirst = true),
-                    amountMinor = (abs(parsed.signedValue) * 100.0).roundToLong(),
+                    timestampMillis = parsedDate.millis,
+                    amountMinor = magMinor,
                     type = decision.type,
                     merchant = cleanMerchant,
                     rawDescription = desc,

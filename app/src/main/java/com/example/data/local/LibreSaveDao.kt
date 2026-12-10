@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import com.example.data.model.AuditLogEntity
 import com.example.data.model.CategoryEntity
 import com.example.data.model.ChatMessageEntity
 import com.example.data.model.ClassificationMemoryEntity
@@ -38,6 +39,17 @@ interface TransactionDao {
 
     @Query("SELECT EXISTS(SELECT 1 FROM transactions WHERE dedupeHash = :hash)")
     suspend fun existsByDedupeHash(hash: String): Boolean
+
+    @Query("SELECT * FROM transactions WHERE amountMinor = :amountMinor AND type = :type AND timestampMillis BETWEEN :minTimestamp AND :maxTimestamp")
+    suspend fun findRecentCandidates(
+        amountMinor: Long,
+        type: String,
+        minTimestamp: Long,
+        maxTimestamp: Long
+    ): List<TransactionEntity>
+
+    @Query("UPDATE transactions SET categoryId = :newCategoryId WHERE categoryId = :oldCategoryId")
+    suspend fun reassignCategory(oldCategoryId: String, newCategoryId: String): Int
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIgnore(entity: TransactionEntity): Long
@@ -115,6 +127,15 @@ interface MerchantRuleDao {
 
     @Query("SELECT * FROM merchant_rules WHERE normalizedPattern = :pattern LIMIT 1")
     suspend fun getByNormalizedPattern(pattern: String): MerchantRuleEntity?
+
+    @Query(
+        "SELECT * FROM merchant_rules WHERE normalizedPattern = :pattern AND " +
+            "((:directionFilter IS NULL AND directionFilter IS NULL) OR directionFilter = :directionFilter) LIMIT 1"
+    )
+    suspend fun getByNormalizedPatternAndDirection(pattern: String, directionFilter: String?): MerchantRuleEntity?
+
+    @Query("UPDATE merchant_rules SET categoryId = :newCategoryId WHERE categoryId = :oldCategoryId")
+    suspend fun reassignCategory(oldCategoryId: String, newCategoryId: String): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(rule: MerchantRuleEntity): Long
@@ -215,6 +236,12 @@ interface ChatMessageDao {
     @Query("UPDATE chat_messages SET actionApplied = :applied, actionDismissed = :dismissed WHERE id = :id")
     suspend fun updateActionState(id: Long, applied: Boolean, dismissed: Boolean)
 
+    @Query("UPDATE chat_messages SET actionApplied = 1, actionDismissed = 0 WHERE id = :id AND actionApplied = 0")
+    suspend fun markActionAppliedIfPending(id: Long): Int
+
+    @Query("UPDATE chat_messages SET actionApplied = 0, actionDismissed = 0 WHERE id = :id AND actionApplied = 1")
+    suspend fun clearActionAppliedIfApplied(id: Long): Int
+
     @Query("UPDATE chat_messages SET undoSnapshotJson = :undoJson WHERE id = :id")
     suspend fun updateUndoSnapshot(id: Long, undoJson: String?)
 
@@ -287,10 +314,34 @@ interface SubscriptionDao {
     @Query("UPDATE subscriptions SET status = :status WHERE id = :id")
     suspend fun updateStatus(id: Long, status: String)
 
+    @Query("UPDATE subscriptions SET categoryId = :newCategoryId WHERE categoryId = :oldCategoryId")
+    suspend fun reassignCategory(oldCategoryId: String, newCategoryId: String): Int
+
     @Query("DELETE FROM subscriptions WHERE id = :id")
     suspend fun deleteById(id: Long)
 
     @Query("DELETE FROM subscriptions")
     suspend fun deleteAll()
+}
+
+@Dao
+interface AuditLogDao {
+    @Insert
+    suspend fun insert(entry: AuditLogEntity): Long
+
+    @Query("SELECT * FROM audit_logs ORDER BY timestampMillis DESC, id DESC LIMIT :limit")
+    fun observeRecent(limit: Int = 200): Flow<List<AuditLogEntity>>
+
+    @Query("SELECT * FROM audit_logs ORDER BY timestampMillis DESC, id DESC LIMIT :limit")
+    suspend fun getRecentOnce(limit: Int = 200): List<AuditLogEntity>
+
+    @Query("SELECT * FROM audit_logs WHERE entityType = :entityType AND entityId = :entityId ORDER BY timestampMillis DESC, id DESC")
+    suspend fun getForEntity(entityType: String, entityId: Long): List<AuditLogEntity>
+
+    @Query("SELECT COUNT(*) FROM audit_logs")
+    suspend fun countAll(): Int
+
+    @Query("SELECT * FROM audit_logs ORDER BY timestampMillis DESC, id DESC")
+    suspend fun getAllOnce(): List<AuditLogEntity>
 }
 

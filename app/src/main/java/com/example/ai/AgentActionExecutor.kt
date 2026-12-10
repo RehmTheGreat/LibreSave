@@ -19,9 +19,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
+import com.example.data.MoneyMath
 import java.util.Locale
-import kotlin.math.abs
-import kotlin.math.roundToLong
 
 /**
  * Polymorphic action executor & full-fidelity Undo engine for the LibreSave Financial Agent.
@@ -128,7 +127,7 @@ internal class AgentActionExecutor(
 
     // --- 0. Compound Multi-Step BATCH ---
 
-    private suspend fun executeBatch(payload: JSONObject): ActionExecutionResult {
+    private suspend fun executeBatch(payload: JSONObject): ActionExecutionResult = repository.runInTransaction {
         val actionsArr = payload.optJSONArray("actions")
             ?: error("BATCH action requires an 'actions' array.")
         require(actionsArr.length() > 0) { "BATCH action list is empty." }
@@ -158,7 +157,7 @@ internal class AgentActionExecutor(
                 put("steps", undoSteps)
             }.toString()
         } else null
-        return ActionExecutionResult(
+        ActionExecutionResult(
             summary = summaries.joinToString(" "),
             undoSnapshotJson = compositeUndo
         )
@@ -188,7 +187,7 @@ internal class AgentActionExecutor(
         }
     }
 
-    private suspend fun executeTransactionsAdd(payload: JSONObject): ActionExecutionResult {
+    private suspend fun executeTransactionsAdd(payload: JSONObject): ActionExecutionResult = repository.runInTransaction {
         val itemsArr = payload.optJSONArray("items")
         val itemsToInsert = if (itemsArr != null && itemsArr.length() > 0) {
             (0 until itemsArr.length()).mapNotNull { itemsArr.optJSONObject(it) }
@@ -201,17 +200,22 @@ internal class AgentActionExecutor(
         var lastMerchant = ""
         var lastType = TxType.EXPENSE
         for (item in itemsToInsert) {
-            val amount = abs(item.optDouble("amount", 0.0))
-            require(amount > 0.0) { "Transaction amount must be positive." }
+            val amountMinor = MoneyMath.parseJsonAmountToMinor(item, "amount", allowZero = false)
+                ?: error("Transaction amount must be between 0.01 and 1,000,000,000.00.")
             val rawType = item.optString("type", item.optString("txType", TxType.EXPENSE)).uppercase(Locale.US)
             val type = normalizeTxType(rawType)
             val merchant = item.optString("merchant", "Manual Entry").trim().ifBlank { "Manual Entry" }
             val defaultCat = defaultCategoryForType(type)
             val categoryId = item.optString("categoryId", defaultCat).trim().ifBlank { defaultCat }
             val note = item.optString("note", "Added via LibreSave Agent")
-            val ts = parseIsoDateNoon(item.optString("date", "")) ?: System.currentTimeMillis()
+            val rawDate = item.optString("date", "").trim()
+            val ts = if (rawDate.isNotBlank()) {
+                parseIsoDateNoon(rawDate) ?: error("Invalid calendar date: '$rawDate'.")
+            } else {
+                System.currentTimeMillis()
+            }
             val id = repository.addTransaction(
-                amountMinor = (amount * 100.0).roundToLong(),
+                amountMinor = amountMinor,
                 type = type,
                 merchant = merchant,
                 categoryId = categoryId,
@@ -235,10 +239,10 @@ internal class AgentActionExecutor(
         } else {
             "Added ${insertedIds.size} transactions to your ledger."
         }
-        return ActionExecutionResult(summary, undo)
+        ActionExecutionResult(summary, undo)
     }
 
-    private suspend fun executeTransactionsUpdate(payload: JSONObject): ActionExecutionResult {
+    private suspend fun executeTransactionsUpdate(payload: JSONObject): ActionExecutionResult = repository.runInTransaction {
         // Mode A: explicit per-row updates array
         val updatesArr = payload.optJSONArray("updates")
         if (updatesArr != null && updatesArr.length() > 0) {
@@ -250,11 +254,11 @@ internal class AgentActionExecutor(
                 if (txId <= 0L) continue
                 val existing = repository.getTransactionById(txId) ?: continue
                 beforeList.add(existing)
-                repository.updateTransaction(applyPatchToTransaction(existing, item))
+                repository.updateTransaction(applyPatchToTransaction(existing, item), auditSource = "AGENT")
                 updated++
             }
             require(updated > 0) { "No matching transactions found for update." }
-            return ActionExecutionResult(
+            return@runInTransaction ActionExecutionResult(
                 summary = "Updated $updated transaction(s).",
                 undoSnapshotJson = buildTxListUndoJson(beforeList)
             )
@@ -268,16 +272,16 @@ internal class AgentActionExecutor(
         require(matched.isNotEmpty()) { "No transactions matched the filter to update." }
 
         matched.forEach { existing ->
-            repository.updateTransaction(applyPatchToTransaction(existing, setObj))
+            repository.updateTransaction(applyPatchToTransaction(existing, setObj), auditSource = "AGENT")
         }
         val undo = if (matched.size <= MAX_UNDO_TX_SNAPSHOT) buildTxListUndoJson(matched) else null
-        return ActionExecutionResult(
+        ActionExecutionResult(
             summary = "Updated ${matched.size} matching transaction(s).",
             undoSnapshotJson = undo
         )
     }
 
-    private suspend fun executeTransactionsDelete(payload: JSONObject): ActionExecutionResult {
+    private suspend fun executeTransactionsDelete(payload: JSONObject): ActionExecutionResult = repository.runInTransaction {
         val filterObj = payload.optJSONObject("filter") ?: payload
         val filter = parseTransactionFilter(filterObj)
         val all = repository.getAllTransactionsOnce()
@@ -285,10 +289,10 @@ internal class AgentActionExecutor(
         require(matched.isNotEmpty()) { "No matching transactions found to delete." }
 
         val deletedCount = if (filter.all && matched.size == all.size) {
-            repository.deleteAllTransactions()
+            repository.deleteAllTransactions(auditSource = "AGENT")
             matched.size
         } else {
-            repository.deleteTransactionsByIds(matched.map { it.id })
+            repository.deleteTransactionsByIds(matched.map { it.id }, auditSource = "AGENT")
         }
 
         val undo = if (matched.size <= MAX_UNDO_TX_SNAPSHOT) buildTxListUndoJson(matched) else null
@@ -297,7 +301,7 @@ internal class AgentActionExecutor(
         } else {
             "Deleted $deletedCount transaction(s) from your ledger."
         }
-        return ActionExecutionResult(summary, undo)
+        ActionExecutionResult(summary, undo)
     }
 
     private fun applyPatchToTransaction(existing: TransactionEntity, patch: JSONObject): TransactionEntity {
@@ -310,11 +314,14 @@ internal class AgentActionExecutor(
             patch.optString("note", existing.note)
         } else existing.note
         val nextAmount = if (patch.has("amount") && !patch.isNull("amount")) {
-            val a = abs(patch.optDouble("amount", -1.0))
-            if (a > 0.0) (a * 100.0).roundToLong() else existing.amountMinor
+            MoneyMath.parseJsonAmountToMinor(patch, "amount", allowZero = false)
+                ?: error("Updated transaction amount must be between 0.01 and 1,000,000,000.00.")
         } else existing.amountMinor
         val nextTs = if (patch.has("date") && !patch.isNull("date")) {
-            parseIsoDateNoon(patch.optString("date", "")) ?: existing.timestampMillis
+            val rawDate = patch.optString("date", "").trim()
+            if (rawDate.isNotBlank()) {
+                parseIsoDateNoon(rawDate) ?: error("Invalid calendar date: '$rawDate'.")
+            } else existing.timestampMillis
         } else existing.timestampMillis
         val nextNeedsReview = if (patch.has("needsReview") && !patch.isNull("needsReview")) {
             patch.optBoolean("needsReview", false)
@@ -559,14 +566,27 @@ internal class AgentActionExecutor(
             "ADD" -> {
                 val name = payload.getString("name").trim()
                 require(name.isNotBlank()) { "Subscription name cannot be empty." }
-                val amount = payload.optDouble("amount", 0.0)
+                val isTrial = payload.optBoolean("isFreeTrial", false)
+                val amountMinor = if (payload.has("amount") && !payload.isNull("amount")) {
+                    MoneyMath.parseJsonAmountToMinor(payload, "amount", allowZero = isTrial)
+                        ?: error("Subscription amount must be between ${if (isTrial) "0.00" else "0.01"} and 1,000,000,000.00.")
+                } else if (isTrial) {
+                    0L
+                } else {
+                    error("Paid subscription requires a positive amount.")
+                }
                 val cycle = normalizeSubCycle(payload.optString("billingCycle", SubscriptionCycle.MONTHLY))
                 val customDays = payload.optInt("customCycleDays", 30).coerceIn(1, 365)
-                val isTrial = payload.optBoolean("isFreeTrial", false)
-                val trialEndMillis = parseIsoDateNoon(payload.optString("trialEndDate", ""))
-                val nextBillingMillis = parseIsoDateNoon(payload.optString("nextBillingDate", ""))
-                    ?: trialEndMillis
-                    ?: SubscriptionEntity.addOneCycle(System.currentTimeMillis(), cycle, customDays)
+                val rawTrialDate = payload.optString("trialEndDate", "").trim()
+                val trialEndMillis = if (rawTrialDate.isNotBlank()) {
+                    parseIsoDateNoon(rawTrialDate) ?: error("Invalid trialEndDate: '$rawTrialDate'.")
+                } else null
+                val rawNextDate = payload.optString("nextBillingDate", "").trim()
+                val nextBillingMillis = if (rawNextDate.isNotBlank()) {
+                    parseIsoDateNoon(rawNextDate) ?: error("Invalid nextBillingDate: '$rawNextDate'.")
+                } else {
+                    trialEndMillis ?: SubscriptionEntity.addOneCycle(System.currentTimeMillis(), cycle, customDays)
+                }
                 val remindDays = payload.optInt("remindDaysBefore", 2).coerceIn(0, 30)
                 val cancelUrl = payload.optString("cancelUrl", "").trim()
                 val notes = payload.optString("notes", "").trim()
@@ -574,7 +594,7 @@ internal class AgentActionExecutor(
                 val subId = repository.upsertSubscription(
                     SubscriptionEntity(
                         name = name,
-                        amountMinor = (abs(amount) * 100.0).roundToLong(),
+                        amountMinor = amountMinor,
                         billingCycle = cycle,
                         customCycleDays = customDays,
                         isFreeTrial = isTrial,
@@ -604,15 +624,18 @@ internal class AgentActionExecutor(
                 val nextCustomDays = if (payload.has("customCycleDays")) {
                     payload.optInt("customCycleDays", existing.customCycleDays).coerceIn(1, 365)
                 } else existing.customCycleDays
-                val nextAmount = if (payload.has("amount")) {
-                    (abs(payload.optDouble("amount", existing.amountMinor / 100.0)) * 100.0).roundToLong()
-                } else existing.amountMinor
                 val nextTrial = if (payload.has("isFreeTrial")) payload.optBoolean("isFreeTrial") else existing.isFreeTrial
+                val nextAmount = if (payload.has("amount") && !payload.isNull("amount")) {
+                    MoneyMath.parseJsonAmountToMinor(payload, "amount", allowZero = nextTrial)
+                        ?: error("Subscription amount must be between ${if (nextTrial) "0.00" else "0.01"} and 1,000,000,000.00.")
+                } else existing.amountMinor
                 val nextTrialEnd = if (payload.has("trialEndDate")) {
-                    parseIsoDateNoon(payload.optString("trialEndDate", ""))
+                    val raw = payload.optString("trialEndDate", "").trim()
+                    if (raw.isNotBlank()) parseIsoDateNoon(raw) ?: error("Invalid trialEndDate: '$raw'.") else null
                 } else existing.trialEndMillis
                 val nextBill = if (payload.has("nextBillingDate")) {
-                    parseIsoDateNoon(payload.optString("nextBillingDate", "")) ?: existing.nextBillingMillis
+                    val raw = payload.optString("nextBillingDate", "").trim()
+                    if (raw.isNotBlank()) parseIsoDateNoon(raw) ?: error("Invalid nextBillingDate: '$raw'.") else existing.nextBillingMillis
                 } else existing.nextBillingMillis
                 val nextStatus = if (payload.has("status")) {
                     normalizeSubStatus(payload.optString("status", existing.status))
@@ -736,35 +759,51 @@ internal class AgentActionExecutor(
     // --- 5. SETTINGS Power Tool ---
 
     private suspend fun executeSettingsTool(payload: JSONObject): ActionExecutionResult {
-        val before = settingsRepo.getSettingsOnce()
-        var next = before
+        var newCapMinor: Long? = null
+        var newCurrencySymbol: String? = null
+        var newAutoSms: Boolean? = null
+        var newAutoNotifs: Boolean? = null
         val changes = mutableListOf<String>()
 
         if (payload.has("monthlyCap") && !payload.isNull("monthlyCap")) {
-            val cap = payload.getDouble("monthlyCap")
-            require(cap > 0.0) { "Monthly cap must be greater than zero." }
-            next = next.copy(monthlyCapMinor = (cap * 100.0).roundToLong())
-            changes.add("monthly cap -> ${next.currencySymbol}${FinancialAgentEngine.formatMinor(next.monthlyCapMinor)}")
+            val capMinor = MoneyMath.parseJsonAmountToMinor(payload, "monthlyCap", allowZero = false)
+                ?: error("Monthly cap must be between 0.01 and 1,000,000,000.00.")
+            newCapMinor = capMinor
         }
         if (payload.has("currencySymbol") && !payload.isNull("currencySymbol")) {
             val sym = payload.optString("currencySymbol", "").trim().take(4)
             if (sym.isNotBlank()) {
-                next = next.copy(currencySymbol = sym)
+                newCurrencySymbol = sym
                 changes.add("currency -> $sym")
             }
         }
         if (payload.has("autoCaptureSms") && !payload.isNull("autoCaptureSms")) {
-            val v = payload.optBoolean("autoCaptureSms", before.autoCaptureSms)
-            next = next.copy(autoCaptureSms = v)
+            val v = payload.optBoolean("autoCaptureSms")
+            newAutoSms = v
             changes.add("SMS capture -> ${if (v) "on" else "off"}")
         }
         if (payload.has("autoCaptureNotifications") && !payload.isNull("autoCaptureNotifications")) {
-            val v = payload.optBoolean("autoCaptureNotifications", before.autoCaptureNotifications)
-            next = next.copy(autoCaptureNotifications = v)
+            val v = payload.optBoolean("autoCaptureNotifications")
+            newAutoNotifs = v
             changes.add("notification capture -> ${if (v) "on" else "off"}")
         }
-        require(changes.isNotEmpty()) { "No recognized settings fields were provided." }
-        settingsRepo.saveAll(next)
+        require(newCapMinor != null || changes.isNotEmpty()) { "No recognized settings fields were provided." }
+
+        lateinit var before: com.example.data.prefs.AppSettings
+        var finalSymbol = "$"
+        settingsRepo.update { current ->
+            before = current
+            finalSymbol = newCurrencySymbol ?: current.currencySymbol
+            current.copy(
+                monthlyCapMinor = newCapMinor ?: current.monthlyCapMinor,
+                currencySymbol = finalSymbol,
+                autoCaptureSms = newAutoSms ?: current.autoCaptureSms,
+                autoCaptureNotifications = newAutoNotifs ?: current.autoCaptureNotifications
+            )
+        }
+        if (newCapMinor != null) {
+            changes.add(0, "monthly cap -> $finalSymbol${FinancialAgentEngine.formatMinor(newCapMinor)}")
+        }
 
         val undo = JSONObject().apply {
             put("undoType", "RESTORE_SETTINGS")
@@ -838,7 +877,9 @@ internal class AgentActionExecutor(
 
     suspend fun undo(undoSnapshotJson: String): Result<String> = runCatching {
         val obj = JSONObject(undoSnapshotJson)
-        undoObject(obj)
+        repository.runInTransaction {
+            undoObject(obj)
+        }
     }
 
     private suspend fun undoObject(obj: JSONObject): String {
@@ -1040,12 +1081,8 @@ internal class AgentActionExecutor(
 
             val fromMillis = parseIsoDateStart(obj.optString("fromDate", ""))
             val toMillis = parseIsoDateEnd(obj.optString("toDate", ""))
-            val minMinor = if (obj.has("minAmount") && !obj.isNull("minAmount")) {
-                (abs(obj.optDouble("minAmount", 0.0)) * 100.0).roundToLong()
-            } else null
-            val maxMinor = if (obj.has("maxAmount") && !obj.isNull("maxAmount")) {
-                (abs(obj.optDouble("maxAmount", 0.0)) * 100.0).roundToLong()
-            } else null
+            val minMinor = MoneyMath.parseJsonAmountToMinor(obj, "minAmount", allowZero = true)
+            val maxMinor = MoneyMath.parseJsonAmountToMinor(obj, "maxAmount", allowZero = true)
             val needsReview = if (obj.has("needsReview") && !obj.isNull("needsReview")) {
                 obj.optBoolean("needsReview")
             } else null
@@ -1130,22 +1167,28 @@ internal class AgentActionExecutor(
         private fun parseIsoDateParts(raw: String): Triple<Int, Int, Int>? {
             val trimmed = raw.trim()
             if (trimmed.isBlank()) return null
-            val match = Regex("^(\\d{4})-(\\d{1,2})-(\\d{1,2})").find(trimmed) ?: return null
-            val y = match.groupValues[1].toIntOrNull() ?: return null
+            val match = Regex("^(\\d{4})-(\\d{1,2})-(\\d{1,2})(?:[T\\s].*)?$").find(trimmed) ?: return null
+            val y = match.groupValues[1].toIntOrNull()?.takeIf { it in 1900..2200 } ?: return null
             val m = match.groupValues[2].toIntOrNull()?.takeIf { it in 1..12 } ?: return null
             val d = match.groupValues[3].toIntOrNull()?.takeIf { it in 1..31 } ?: return null
-            return Triple(y, m - 1, d)
+            // Strict non-lenient calendar check (rejects impossible dates like 2026-02-31)
+            val valid = runCatching {
+                Calendar.getInstance().apply {
+                    isLenient = false
+                    clear()
+                    set(y, m - 1, d, 12, 0, 0)
+                    timeInMillis // forces strict validation
+                }
+            }.isSuccess
+            return if (valid) Triple(y, m - 1, d) else null
         }
 
         fun parseIsoDateStart(raw: String): Long? {
             val (y, m, d) = parseIsoDateParts(raw) ?: return null
             return Calendar.getInstance().apply {
-                set(Calendar.YEAR, y)
-                set(Calendar.MONTH, m)
-                set(Calendar.DAY_OF_MONTH, d)
-                set(Calendar.HOUR_OF_DAY, 0)
-                set(Calendar.MINUTE, 0)
-                set(Calendar.SECOND, 0)
+                isLenient = false
+                clear()
+                set(y, m, d, 0, 0, 0)
                 set(Calendar.MILLISECOND, 0)
             }.timeInMillis
         }
@@ -1153,12 +1196,9 @@ internal class AgentActionExecutor(
         fun parseIsoDateEnd(raw: String): Long? {
             val (y, m, d) = parseIsoDateParts(raw) ?: return null
             return Calendar.getInstance().apply {
-                set(Calendar.YEAR, y)
-                set(Calendar.MONTH, m)
-                set(Calendar.DAY_OF_MONTH, d)
-                set(Calendar.HOUR_OF_DAY, 23)
-                set(Calendar.MINUTE, 59)
-                set(Calendar.SECOND, 59)
+                isLenient = false
+                clear()
+                set(y, m, d, 23, 59, 59)
                 set(Calendar.MILLISECOND, 999)
             }.timeInMillis
         }
@@ -1166,12 +1206,9 @@ internal class AgentActionExecutor(
         fun parseIsoDateNoon(raw: String): Long? {
             val (y, m, d) = parseIsoDateParts(raw) ?: return null
             return Calendar.getInstance().apply {
-                set(Calendar.YEAR, y)
-                set(Calendar.MONTH, m)
-                set(Calendar.DAY_OF_MONTH, d)
-                set(Calendar.HOUR_OF_DAY, 12)
-                set(Calendar.MINUTE, 0)
-                set(Calendar.SECOND, 0)
+                isLenient = false
+                clear()
+                set(y, m, d, 12, 0, 0)
                 set(Calendar.MILLISECOND, 0)
             }.timeInMillis
         }

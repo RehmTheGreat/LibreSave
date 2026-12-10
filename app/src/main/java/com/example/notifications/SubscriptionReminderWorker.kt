@@ -3,6 +3,7 @@ package com.example.notifications
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -36,7 +37,7 @@ class SubscriptionReminderWorker(
                 val advanced = working.advanceBillingPast(now)
                 if (advanced != working.nextBillingMillis) {
                     working = working.copy(nextBillingMillis = advanced)
-                    app.ledgerRepository.updateSubscription(working)
+                    app.ledgerRepository.updateSubscription(working, auditSource = "SYSTEM")
                 }
             }
 
@@ -62,6 +63,7 @@ class SubscriptionReminderWorker(
 
     companion object {
         const val PERIODIC_WORK_NAME = "libresave_subscription_reminders"
+        const val IMMEDIATE_WORK_NAME = "libresave_subscription_immediate_check"
 
         fun scheduleDaily(context: Context) {
             val request = PeriodicWorkRequestBuilder<SubscriptionReminderWorker>(24, TimeUnit.HOURS)
@@ -75,7 +77,11 @@ class SubscriptionReminderWorker(
 
         fun runImmediateCheck(context: Context) {
             val request = OneTimeWorkRequestBuilder<SubscriptionReminderWorker>().build()
-            WorkManager.getInstance(context).enqueue(request)
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                IMMEDIATE_WORK_NAME,
+                ExistingWorkPolicy.KEEP,
+                request
+            )
         }
     }
 }

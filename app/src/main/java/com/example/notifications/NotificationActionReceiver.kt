@@ -41,7 +41,11 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 val pendingResult = goAsync()
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
-                        app.ledgerRepository.updateSubscriptionStatus(subId, SubscriptionStatus.CANCELLED)
+                        app.ledgerRepository.updateSubscriptionStatus(
+                            id = subId,
+                            status = SubscriptionStatus.CANCELLED,
+                            auditSource = "NOTIFICATION_ACTION"
+                        )
                         if (notifId > 0) {
                             NotificationManagerCompat.from(context).cancel(notifId)
                         }
@@ -61,7 +65,8 @@ class NotificationActionReceiver : BroadcastReceiver() {
                         app.ledgerRepository.updateTransactionTypeAndCategory(
                             id = txId,
                             txType = TxType.NON_EXPENSE,
-                            categoryId = "transfer"
+                            categoryId = "transfer",
+                            auditSource = "NOTIFICATION_ACTION"
                         )
                         if (notifId > 0) {
                             NotificationManagerCompat.from(context).cancel(notifId)
