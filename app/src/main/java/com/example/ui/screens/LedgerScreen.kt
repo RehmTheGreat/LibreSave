@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.NotificationsActive
@@ -86,11 +87,13 @@ import com.example.data.model.TransactionEntity
 import com.example.data.model.TxType
 import com.example.ui.components.AnimatedCapProgressBar
 import com.example.ui.components.DirectionalSlideContent
+import com.example.ui.components.ResetWorkspaceDialog
 import com.example.ui.components.TactileAccordion
 import com.example.ui.components.TactileAnimatedVisibility
 import com.example.ui.components.TactileButton
 import com.example.ui.components.TactileTonalButton
 import com.example.ui.components.TactileTooltip
+import com.example.ui.components.WorkspaceResetCounts
 import com.example.ui.components.categoryIcon
 import com.example.ui.components.expenseColor
 import com.example.ui.components.formatMoney
@@ -124,6 +127,12 @@ fun LedgerScreen(
     val subscriptions by viewModel.subscriptions.collectAsStateWithLifecycle()
     val detectedSubs by viewModel.detectedSubscriptions.collectAsStateWithLifecycle()
     val hasUrgentSubs by viewModel.hasUrgentSubs.collectAsStateWithLifecycle()
+    val allTransactions by viewModel.transactions.collectAsStateWithLifecycle()
+    val recentAlerts by viewModel.recentAlerts.collectAsStateWithLifecycle()
+    val rules by viewModel.rules.collectAsStateWithLifecycle()
+    val memories by viewModel.memories.collectAsStateWithLifecycle()
+    val ignoredAlertRules by viewModel.ignoredAlertRules.collectAsStateWithLifecycle()
+    val chatMessages by viewModel.chatMessages.collectAsStateWithLifecycle()
 
     var previousTab by remember { mutableIntStateOf(ledgerTab) }
     var tabSlideDir by remember { mutableIntStateOf(1) }
@@ -136,6 +145,7 @@ fun LedgerScreen(
     var showSubSheet by remember { mutableStateOf(false) }
     var showCapDialog by remember { mutableStateOf(false) }
     var showCustomCatDialog by remember { mutableStateOf(false) }
+    var showResetDialog by remember { mutableStateOf(false) }
 
     val currency = settings.currencySymbol
     val isNonExpenseTab = ledgerTab == 1
@@ -224,17 +234,29 @@ fun LedgerScreen(
                         }
                     }
 
-                    if (!isSubsTab) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (!isSubsTab) {
+                            IconButton(
+                                onClick = {
+                                    showSearch = !showSearch
+                                    if (!showSearch) viewModel.setSearchQuery("")
+                                },
+                                modifier = Modifier.testTag("toggle_search_btn")
+                            ) {
+                                Icon(
+                                    imageVector = if (showSearch) Icons.Filled.Close else Icons.Filled.Search,
+                                    contentDescription = "Search transactions"
+                                )
+                            }
+                        }
                         IconButton(
-                            onClick = {
-                                showSearch = !showSearch
-                                if (!showSearch) viewModel.setSearchQuery("")
-                            },
-                            modifier = Modifier.testTag("toggle_search_btn")
+                            onClick = { showResetDialog = true },
+                            modifier = Modifier.testTag("ledger_reset_btn")
                         ) {
                             Icon(
-                                imageVector = if (showSearch) Icons.Filled.Close else Icons.Filled.Search,
-                                contentDescription = "Search transactions"
+                                imageVector = Icons.Filled.DeleteSweep,
+                                contentDescription = "Reset ledger and history",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
@@ -858,6 +880,35 @@ fun LedgerScreen(
             onCreate = { name, type ->
                 viewModel.addCustomCategory(name, type, 0xFF38BDF8L)
                 showCustomCatDialog = false
+            }
+        )
+    }
+
+    if (showResetDialog) {
+        ResetWorkspaceDialog(
+            counts = WorkspaceResetCounts(
+                transactions = allTransactions.size,
+                alertLogs = recentAlerts.size,
+                subscriptions = subscriptions.size,
+                merchantRules = rules.size,
+                memories = memories.size,
+                ignoreRules = ignoredAlertRules.size,
+                customCategories = categories.count { !it.isDefault },
+                chatMessages = chatMessages.size
+            ),
+            onDismiss = { showResetDialog = false },
+            onConfirm = { clearTxs, clearAlerts, clearRules, clearMems, clearIgnore, clearSubs, clearCats, clearChat ->
+                showResetDialog = false
+                viewModel.resetWorkspace(
+                    clearTransactions = clearTxs,
+                    clearAlertLogs = clearAlerts,
+                    clearMerchantRules = clearRules,
+                    clearMemories = clearMems,
+                    clearIgnoreRules = clearIgnore,
+                    clearSubscriptions = clearSubs,
+                    clearCustomCategories = clearCats,
+                    clearChatHistory = clearChat
+                )
             }
         )
     }

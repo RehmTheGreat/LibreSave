@@ -10,16 +10,20 @@ plugins {
 
 android {
   namespace = "com.example"
-  compileSdk { version = release(36) { minorApiLevel = 1 } }
+  compileSdk = 37
 
   defaultConfig {
     applicationId = "com.aistudio.libresave.xkmqvr"
-    minSdk = 24
+    minSdk = 26
     targetSdk = 36
     versionCode = (project.findProperty("appVersionCode") as? String)?.toIntOrNull() ?: 3
     versionName = (project.findProperty("appVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "0.2.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    ndk {
+      abiFilters += listOf("arm64-v8a", "x86_64")
+    }
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -63,6 +67,13 @@ android {
   buildFeatures {
     compose = true
     buildConfig = true
+  }
+  packaging {
+    jniLibs {
+      // Extract native libs so ggml_backend_load_all discovers ARMv8.2 dotprod / v8.6 i8mm / v9.2 SVE2 plugins
+      useLegacyPackaging = true
+      excludes += "**/libparakeet.so"
+    }
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
   dependenciesInfo {
@@ -123,7 +134,7 @@ dependencies {
   implementation(libs.okhttp)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
-  implementation(libs.llamacpp.kotlin)
+  implementation(libs.llamatik.core.android)
   implementation(libs.androidx.work.runtime.ktx)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)

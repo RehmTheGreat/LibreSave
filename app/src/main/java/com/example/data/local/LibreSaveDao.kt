@@ -74,6 +74,9 @@ interface TransactionDao {
     @Query("DELETE FROM transactions WHERE id = :id")
     suspend fun deleteById(id: Long)
 
+    @Query("DELETE FROM transactions WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>): Int
+
     @Query("DELETE FROM transactions")
     suspend fun deleteAll()
 }
@@ -94,6 +97,9 @@ interface CategoryDao {
 
     @Query("DELETE FROM categories WHERE id = :id AND isDefault = 0")
     suspend fun deleteCustom(id: String)
+
+    @Query("DELETE FROM categories WHERE isDefault = 0")
+    suspend fun deleteAllCustom(): Int
 }
 
 @Dao
@@ -176,8 +182,14 @@ interface RawAlertDao {
     @Query("SELECT * FROM raw_alerts ORDER BY receivedAt DESC LIMIT 100")
     fun observeRecent(): Flow<List<RawAlertEntity>>
 
+    @Query("SELECT * FROM raw_alerts ORDER BY receivedAt DESC")
+    suspend fun getAllOnce(): List<RawAlertEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(alert: RawAlertEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(alerts: List<RawAlertEntity>)
 
     @Query("UPDATE raw_alerts SET status = :status, linkedTransactionId = :txId WHERE id = :id")
     suspend fun updateStatus(id: Long, status: String, txId: Long?)

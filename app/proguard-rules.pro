@@ -2,10 +2,9 @@
 -keepattributes SourceFile,LineNumberTable
 -keepattributes Signature,InnerClasses,EnclosingMethod
 
-# Native JNI llama.cpp bindings (must preserve native method names & callback classes)
--keep class io.github.ljcamargo.** { *; }
--keep class org.nehuatl.** { *; }
--keep class com.llama.** { *; }
+# Native JNI llama.cpp bindings via Llamatik 2.6.0 (preserve native method names & GenStream callbacks)
+-keep class com.llamatik.** { *; }
+-keep interface com.llamatik.core.platform.GenStream { *; }
 -keepclasseswithmembernames class * {
     native <methods>;
 }

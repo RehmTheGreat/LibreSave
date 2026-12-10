@@ -30,14 +30,14 @@ These rules come directly from explicit product owner requirements:
    - Users must only see optional **Sign Up** (generates 16-digit account number) and **Sign In** (accepts 16-digit account number) under *Settings → Account & Backup*.
    - Cloud backups are intentionally **unencrypted full JSON snapshots** (`schemaVersion = 4`, covering transactions, categories, rules with `directionFilter`/`alwaysAsk`, memories, ignored alert rules, subscriptions, monthly cap, typography/notification/UI prefs, user API keys, ChatGPT tokens, and local model choices) so data survives unreliable phones.
 3. **Zero-Config On-Device Models Only**
-   - Local models MUST be **uncensored / abliterated 4-bit GGUF** variants running natively inside the app via `io.github.ljcamargo:llamacpp-kotlin:0.4.0` (`org.nehuatl.llamacpp.LlamaAndroid`, `arm64-v8a` `dotprod` + `i8mm`), validated against `GgufHeaderInspector.SUPPORTED_ARCHITECTURES` before loading.
-   - Verified built-in presets (100% compatible with the shipped `librnllama*.so` 43-architecture set):
-     - **Qwen3-1.7B (Abliterated, 4-bit Q4_K_M, arch `qwen3`)** — auto-resolved from `mradermacher/Qwen3-1.7B-abliterated-GGUF` (with fallbacks).
-     - **LFM2.5-1.2B (Abliterated, 4-bit Q4_K_M, arch `lfm2`)** — auto-resolved from `mradermacher/LFM2.5-1.2B-Instruct-abliterated-GGUF` (with fallbacks).
-   - Old preset IDs (`lfm3-1.7b-uncensored`, `k2-horizon-0.9b-heretic`) are cleaned up on migration if undownloaded; user-imported `.gguf` files are always preserved.
+   - Local models MUST be **uncensored / heretic 4-bit GGUF** variants running natively inside the app via `com.llamatik:core-android:2.6.0` (`com.llamatik.core.platform.LlamaBridge`, Dec 2026 `llama.cpp` with dynamic ARMv8.0 / v8.2 dotprod / v8.2 fp16 / v8.6 i8mm / v9.0 SVE / v9.2 SVE2 SIMD CPU dispatch + Flash Attention), validated against `GgufHeaderInspector.SUPPORTED_ARCHITECTURES` before loading.
+   - Exclusive built-in presets (100% natively supported by `com.llamatik:core-android:2.6.0`):
+     - **LFM3-1.7B (Uncensored, 4-bit Q4_K_M, arch `lfm3`)** — auto-resolved from `AtomicChat/LFM3-1.7B-Uncensored-GGUF` (direct fallback `LFM3-1.7B-Uncensored-AD-Q4_K_M.gguf`).
+     - **K2 Horizon 0.9B (Heretic, 4-bit Q4_K_M, arch `k2-horizon`)** — auto-resolved from `mradermacher/K2-Horizon-0.9B-heretic-i1-GGUF` (direct fallback `K2-Horizon-0.9B-heretic.i1-Q4_K_M.gguf`).
+   - Legacy preset IDs (`qwen3_1_7b_uncensored_q4`, `lfm2_5_1_2b_uncensored_q4`, etc.) are cleaned up on migration if undownloaded; user-imported `.gguf` files are always preserved.
    - **Never** show localhost URLs (`127.0.0.1:8080`), terminal/`llama-server` commands, MediaPipe `.task` prompts, or manual HuggingFace URL dialogs in Settings.
    - Settings → On-Device Models shows ONLY the download cards (plus 32-bit device warning with Cloud AI shortcut), **Import `.gguf` File**, and lightweight CPU thread / auto-unload battery controls.
-   - **Automatic battery lifecycle & adaptive init:** Models check 64-bit ABI + GGUF binary header metadata (`GgufHeaderInspector`), scale `n_ctx`/`n_batch` to available RAM, use a 3-attempt mmap/ctx fallback ladder with zero FD leaks, load lazily when used in Agent/Import, and unload (`releaseContext`) automatically after the idle timer (default 90s), when switching away from the Agent tab, or when backgrounding the app (`MainActivity.onStop()`).
+   - **Automatic battery lifecycle & adaptive init:** Models check 64-bit ABI + GGUF binary header metadata (`GgufHeaderInspector`), scale `n_ctx`/`n_batch` to available RAM with Flash Attention enabled, use a 3-attempt mmap/no-mmap fallback ladder + fast direct-answer chat templates (`StreamingTokenFilter`), load lazily when used in Agent/Import, and unload (`releaseContext`) automatically after the idle timer (default 90s), when switching away from the Agent tab, or when backgrounding the app (`MainActivity.onStop()`).
 4. **1-Tap Login with ChatGPT (OpenAI Codex Auth)**
    - **Never** ask the user for an OpenAI OAuth Client ID or manual Bearer token.
    - Tapping **Login with ChatGPT** starts an ephemeral loopback HTTP listener strictly on `127.0.0.1:1455` (`/auth/callback`), opens `https://auth.openai.com/oauth/authorize` with PKCE `S256` + CSRF `state` using Codex public client `app_EMoamEEZ73f0CkXaXp7hrann`, exchanges the code at `https://auth.openai.com/oauth/token`, extracts `chatgpt_account_id` + email from JWT, closes port `1455`, and redirects back to `libresave://auth/done`.
@@ -56,7 +56,7 @@ These rules come directly from explicit product owner requirements:
 
 | Issue Found on Real Device | Root Cause | Permanent Fix |
 |---|---|---|
-| Native GGUF init failed on `K2 Horizon 0.9B` & `LFM3-1.7B` | `llamacpp-kotlin:0.4.0` `.so` lacked `k2_horizon` & `lfm3` architectures; hardcoded `n_ctx=4096`/`use_mmap=true` leaked detached FDs | Built `GgufHeaderInspector` to validate GGUF v2/v3 headers against the binary's 43 supported architectures; switched presets to verified `Qwen3-1.7B` (`qwen3`) & `LFM2.5-1.2B` (`lfm2`); added 64-bit ABI check, RAM-adaptive context, and 3-attempt mmap/no-mmap fallback ladder |
+| Native GGUF init failed on `K2 Horizon 0.9B` & `LFM3-1.7B` | `llamacpp-kotlin:0.4.0` `.so` lacked `k2-horizon` & `lfm3` architectures; hardcoded `n_ctx=4096`/`use_mmap=true` leaked detached FDs | Upgraded native runtime to `com.llamatik:core-android:2.6.0` (Dec 2026 `llama.cpp` with native `lfm3` & `k2-horizon` + ARMv8/v9 SIMD CPU backend dispatch + Flash Attention); added `GgufHeaderInspector`, fast direct-answer chat templates, `StreamingTokenFilter`, and 3-attempt mmap/no-mmap fallback ladder |
 | Noticeable scrolling lag across app | Unoptimized `debug` APK in CI; date formatting in composition; monolithic Settings LazyColumn item | Enabled R8 minification/shrinking in CI; moved ledger grouping/totals onto `Dispatchers.Default` (`LedgerDerivedState`); split Settings into dedicated sub-screens |
 | Wide empty bar above keyboard | Bottom `NavigationBar` stayed visible alongside `.imePadding()` without `consumeWindowInsets` | Hid `NavigationBar` whenever `isImeVisible`, applied `.padding(innerPadding).consumeWindowInsets(innerPadding)` |
 | Blanket grouping misclassified mixed-purpose person transfers; Agent claimed rules changed without real actions | Reverse substring `rule.normalizedPattern.contains(normalized)` matched `"ali"` to `"ali raza transfer"`; no per-item import splitting or `alwaysAsk` flag | Removed reverse substring match; added `directionFilter`, `alwaysAsk`, expandable per-row Import splitting, grounded Agent capabilities + honesty rule, `MARK_CONTACT_VARIABLE_PURPOSE` / `DELETE_MERCHANT_RULE` / `BATCH_UPDATE_TRANSACTIONS`, and persisted `undoSnapshotJson` reversal |
@@ -80,11 +80,11 @@ These rules come directly from explicit product owner requirements:
 
 ### Important Build & Library Notes
 - **Always use `gradle` (not `./gradlew`)** inside the AI Studio build sandbox.
-- **`io.github.ljcamargo:llamacpp-kotlin:0.4.0` gotchas:**
-  - Its Kotlin package is **`org.nehuatl.llamacpp`** (`LlamaAndroid`, `LlamaHelper`, `LlamaContext`), NOT `io.github.ljcamargo`.
-  - Keep `-keep class org.nehuatl.** { *; }` plus keep rules for `DownloadForegroundService`, `NotificationActionReceiver`, and `SubscriptionReminderWorker` in `app/proguard-rules.pro`.
-  - `LlamaAndroid.startEngine(...)` and `LlamaAndroid.launchCompletion(...)` return nullable `Map<String, Any>?` — always use safe calls (`res?.get(...)`).
-  - `LlamaAndroid.startEngine` checks `isGGUF(Uri.parse(params["model"]))`, so pass `"model" to Uri.fromFile(file).toString()` alongside `"model_fd" to pfd.detachFd()` (and close the PFD cleanly on error).
+- **`com.llamatik:core-android:2.6.0` notes:**
+  - Kotlin package is **`com.llamatik.core.platform`** (`LlamaBridge`, `GenStream`, `LlamaSession`), compiled for `minSdk = 26` and `Kotlin 2.4.21`.
+  - Keep `-keep class com.llamatik.** { *; }` and `-keep interface com.llamatik.core.platform.GenStream { *; }` plus keep rules for `DownloadForegroundService`, `NotificationActionReceiver`, and `SubscriptionReminderWorker` in `app/proguard-rules.pro`.
+  - Keep `packaging { jniLibs { useLegacyPackaging = true } }` in `app/build.gradle.kts` so `ggml_backend_load_all` extracts and dynamically loads all ARMv8.2 dotprod / v8.6 i8mm / v9.2 SVE2 CPU backend plugins on Android.
+  - Always call `LlamaBridge.updateGenerateParams(...)` BEFORE `LlamaBridge.initGenerateModel(path)` so `contextLength`, `numThreads`, `useMmap`, `flashAttention`, and `batchSize` take effect on context creation.
 - Verify Unit Tests (`gradle :app:testDebugUnitTest --tests "com.example.LibreSaveCoreUnitTest" --no-daemon`), Debug (`compile_applet`), and R8 Release (`gradle :app:minifyReleaseWithR8 --no-daemon`) after significant changes.
 
 ---
@@ -96,10 +96,10 @@ These rules come directly from explicit product owner requirements:
 ├── README.md                           # Public project overview & setup guide
 ├── docs/ARCHITECTURE.md                # Detailed technical architecture & data flows
 ├── .github/workflows/build-apk.yml     # CI: R8 Release APK + conditional a1 server sync
-├── gradle/libs.versions.toml           # Version catalog (Compose, Room, WorkManager, OkHttp, llamacpp-kotlin)
+├── gradle/libs.versions.toml           # Version catalog (Compose, Room, WorkManager, OkHttp, llamatik-core-android)
 ├── app/
-│   ├── build.gradle.kts                # R8 minify/shrink, signingConfigs (do not touch)
-│   ├── proguard-rules.pro              # R8 keep rules for org.nehuatl.**, Room, WorkManager, services/receivers
+│   ├── build.gradle.kts                # R8 minify/shrink, minSdk 26, legacy jniLibs, signingConfigs (do not touch)
+│   ├── proguard-rules.pro              # R8 keep rules for com.llamatik.**, Room, WorkManager, services/receivers
 │   └── src/
 │       ├── test/java/com/example/
 │       │   └── LibreSaveCoreUnitTest.kt # Unit/Robolectric tests (CSV, SMS, GGUF, Rules, Markdown, Undo, Subs)
@@ -111,7 +111,7 @@ These rules come directly from explicit product owner requirements:
 │               ├── data/
 │               │   ├── model/Entities.kt           # Room entities (Transactions, Rules, Subscriptions, Chat, Models)
 │               │   ├── local/LibreSaveDao.kt       # Room DAOs
-│               │   ├── local/LibreSaveDatabase.kt  # Room DB v3 + MIGRATION_1_2/2_3 + Qwen3/LFM2.5 presets
+│               │   ├── local/LibreSaveDatabase.kt  # Room DB v3 + MIGRATION_1_2/2_3 + LFM3-1.7B & K2 Horizon 0.9B presets
 │               │   ├── prefs/AppSettingsRepository.kt # DataStore settings, locale currency, typography & notif prefs
 │               │   ├── repository/LedgerRepository.kt # CRUD, direction/alwaysAsk rules, subscriptions, JSON v4 backup
 │               │   ├── repository/SubscriptionDetector.kt # Recurring charge & known-merchant subscription detector
@@ -131,8 +131,8 @@ These rules come directly from explicit product owner requirements:
 │               ├── updater/
 │               │   └── AppUpdateManager.kt         # GitHub Releases updater + foreground APK download
 │               ├── ai/
-│               │   ├── GgufHeaderInspector.kt      # Binary GGUF v2/v3 metadata & 43-arch compatibility checker
-│               │   ├── LocalModelManager.kt        # Native LlamaAndroid GGUF engine, RAM-adaptive 3-attempt loader
+│               │   ├── GgufHeaderInspector.kt      # Binary GGUF v2/v3 metadata & Llamatik 2.6.0 architecture checker
+│               │   ├── LocalModelManager.kt        # Native LlamaBridge GGUF engine, Flash Attention, 3-attempt loader, StreamingTokenFilter
 │               │   ├── ChatGptOAuthManager.kt      # 1-tap Codex OAuth loopback + JWT expiry helper
 │               │   ├── AiProviderRouter.kt         # Multi-provider SSE/streaming router + proactive token refresh
 │               │   └── FinancialAgentEngine.kt     # Honest context prompt, <<<ACTION>>>, undo snapshots, classifier

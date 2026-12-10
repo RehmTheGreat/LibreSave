@@ -4,7 +4,6 @@ import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
 import android.os.Build
-import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.util.Log
 import com.example.data.local.LibreSaveDatabase
@@ -14,6 +13,8 @@ import com.example.data.model.ModelDownloadStatus
 import com.example.data.repository.LedgerRepository
 import com.example.notifications.DownloadForegroundService
 import com.example.notifications.LibreSaveNotificationCenter
+import com.llamatik.core.platform.GenStream
+import com.llamatik.core.platform.LlamaBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,9 +24,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -33,12 +34,14 @@ import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
-import org.nehuatl.llamacpp.LlamaAndroid
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 sealed interface LocalEngineState {
     data object Standby : LocalEngineState
@@ -62,7 +65,141 @@ data class ModelDownloadLiveState(
 )
 
 /**
- * Embedded native Android GGUF inference engine powered by llamacpp-kotlin (ARM64 dotprod/i8mm).
+ * Streaming-safe token sanitizer that strips `<think>...</think>` / `<ifm|think>...</ifm|think>` blocks
+ * and halts cleanly on model stop markers (`<|im_end|>`, `<|ifm|im_end|>`, `<|endoftext|>`, etc.)
+ * without leaking partial tags into the UI or JSON classifier.
+ */
+internal class StreamingTokenFilter(
+    private val onEmit: (String) -> Unit,
+    private val onStopDetected: () -> Unit
+) {
+    private val buffer = StringBuilder()
+    private var insideThinkTag: String? = null // "</think>" or "</ifm|think>"
+    private var stopped = false
+
+    fun onDelta(delta: String) {
+        if (stopped || delta.isEmpty()) return
+        buffer.append(delta)
+        drain(flushAll = false)
+    }
+
+    fun finish() {
+        if (stopped) return
+        drain(flushAll = true)
+    }
+
+    private fun drain(flushAll: Boolean) {
+        while (!stopped && buffer.isNotEmpty()) {
+            val activeCloseTag = insideThinkTag
+            if (activeCloseTag != null) {
+                val closeIdx = buffer.indexOf(activeCloseTag)
+                if (closeIdx >= 0) {
+                    buffer.delete(0, closeIdx + activeCloseTag.length)
+                    // Trim leading newlines immediately after </think>
+                    while (buffer.isNotEmpty() && (buffer[0] == '\n' || buffer[0] == '\r')) {
+                        buffer.deleteCharAt(0)
+                    }
+                    insideThinkTag = null
+                    continue
+                }
+                if (flushAll) {
+                    buffer.clear()
+                    insideThinkTag = null
+                } else {
+                    // Keep only enough tail chars to match a split closing tag
+                    val keep = activeCloseTag.length
+                    if (buffer.length > keep) {
+                        buffer.delete(0, buffer.length - keep)
+                    }
+                }
+                return
+            }
+
+            // 1. Check stop tokens first
+            var earliestStop = -1
+            for (stop in STOP_MARKERS) {
+                val idx = buffer.indexOf(stop)
+                if (idx >= 0 && (earliestStop < 0 || idx < earliestStop)) {
+                    earliestStop = idx
+                }
+            }
+            if (earliestStop >= 0) {
+                if (earliestStop > 0) {
+                    emitClean(buffer.substring(0, earliestStop))
+                }
+                buffer.clear()
+                stopped = true
+                onStopDetected()
+                return
+            }
+
+            // 2. Check opening think tags
+            var earliestThinkIdx = -1
+            var earliestCloseTag: String? = null
+            var earliestOpenLen = 0
+            for ((openTag, closeTag) in THINK_PAIRS) {
+                val idx = buffer.indexOf(openTag)
+                if (idx >= 0 && (earliestThinkIdx < 0 || idx < earliestThinkIdx)) {
+                    earliestThinkIdx = idx
+                    earliestCloseTag = closeTag
+                    earliestOpenLen = openTag.length
+                }
+            }
+            if (earliestThinkIdx >= 0 && earliestCloseTag != null) {
+                if (earliestThinkIdx > 0) {
+                    emitClean(buffer.substring(0, earliestThinkIdx))
+                }
+                buffer.delete(0, earliestThinkIdx + earliestOpenLen)
+                insideThinkTag = earliestCloseTag
+                continue
+            }
+
+            // 3. Emit safe prefix (hold back potential partial tag prefix starting with '<' unless flushing)
+            if (flushAll) {
+                emitClean(buffer.toString())
+                buffer.clear()
+                return
+            }
+            val lastLt = buffer.lastIndexOf('<')
+            if (lastLt >= 0 && buffer.length - lastLt < MAX_TAG_LOOKAHEAD) {
+                if (lastLt > 0) {
+                    emitClean(buffer.substring(0, lastLt))
+                    buffer.delete(0, lastLt)
+                }
+                return
+            }
+            emitClean(buffer.toString())
+            buffer.clear()
+        }
+    }
+
+    private fun emitClean(chunk: String) {
+        if (chunk.isNotEmpty()) {
+            onEmit(chunk)
+        }
+    }
+
+    companion object {
+        private const val MAX_TAG_LOOKAHEAD = 18
+        private val THINK_PAIRS = listOf(
+            "<think>" to "</think>",
+            "<ifm|think>" to "</ifm|think>"
+        )
+        private val STOP_MARKERS = listOf(
+            "<|im_end|>",
+            "<|ifm|im_end|>",
+            "<|endoftext|>",
+            "<|eot_id|>",
+            "</s>",
+            "<|end|>"
+        )
+    }
+}
+
+/**
+ * Embedded native Android GGUF inference engine powered by Llamatik 2.6.0 (upstream Dec 2026 llama.cpp)
+ * with native `lfm3` (LFM3-1.7B) & `k2-horizon` (K2 Horizon 0.9B) support, dynamic ARMv8.2/v8.6/v9.2
+ * SIMD CPU backend dispatch, Flash Attention, adaptive RAM context scaling, and automatic idle unload.
  */
 class LocalModelManager(
     private val context: Context,
@@ -80,18 +217,26 @@ class LocalModelManager(
         .followRedirects(true)
         .build()
 
-    private val llama: LlamaAndroid by lazy { LlamaAndroid(context.contentResolver) }
-
     @Volatile
-    private var activeContextId: Int? = null
+    private var modelLoaded: Boolean = false
     @Volatile
     private var loadedModelId: String? = null
     @Volatile
     private var loadedModelPath: String? = null
     @Volatile
+    private var loadedModelArch: String? = null
+    @Volatile
     private var loadedThreads: Int = 4
     @Volatile
-    private var activeTokenSink: ((String) -> Unit)? = null
+    private var loadedRequestedThreads: Int = 4
+    @Volatile
+    private var loadedContextLength: Int = 2048
+    @Volatile
+    private var loadedUseMmap: Boolean = true
+    @Volatile
+    private var loadedFlashAttn: Boolean = true
+    @Volatile
+    private var loadedBatchSize: Int = 256
 
     private var idleUnloadJob: Job? = null
 
@@ -413,7 +558,7 @@ class LocalModelManager(
             if (!meta.isSupportedByEmbeddedRuntime) {
                 tmpFile.delete()
                 error(
-                    "Model architecture '${meta.architecture ?: "unknown"}' is not supported by the embedded llama.cpp engine. Supported families include qwen3, qwen2, lfm2, llama, gemma3, phi3, mistral, smollm3."
+                    "Model architecture '${meta.architecture ?: "unknown"}' is not supported by the embedded llama.cpp engine."
                 )
             }
 
@@ -451,7 +596,7 @@ class LocalModelManager(
             runCatching { File(model.localFilePath).delete() }
         }
         val isBuiltInPreset =
-            model.id == LibreSaveDatabase.MODEL_QWEN3_ID || model.id == LibreSaveDatabase.MODEL_LFM25_ID
+            model.id == LibreSaveDatabase.MODEL_LFM3_ID || model.id == LibreSaveDatabase.MODEL_K2_ID
         if (isBuiltInPreset) {
             repository.updateLocalModelDownload(
                 id = model.id,
@@ -487,55 +632,66 @@ class LocalModelManager(
         idleUnloadJob?.cancel()
 
         engineMutex.withLock {
-            val ctxId = ensureModelLoadedLocked(model, file, cpuThreads.coerceIn(2, 8))
+            val safeThreads = cpuThreads.coerceIn(2, 8)
+            ensureModelLoadedLocked(model, file, safeThreads)
             _engineState.value = LocalEngineState.Generating(model.displayName)
 
-            val messages = buildList<Map<String, Any>> {
+            val clampedTemp = temperature.coerceIn(0.05f, 1.2f)
+            val clampedMaxTokens = maxTokens.coerceIn(256, 2048)
+
+            // Apply runtime sampling parameters while preserving loaded context/mmap/flashAttention settings
+            LlamaBridge.updateGenerateParams(
+                temperature = clampedTemp,
+                maxTokens = clampedMaxTokens,
+                topP = 0.9f,
+                topK = 40,
+                repeatPenalty = 1.08f,
+                contextLength = loadedContextLength,
+                numThreads = loadedThreads,
+                useMmap = loadedUseMmap,
+                flashAttention = loadedFlashAttn,
+                batchSize = loadedBatchSize,
+                gpuLayers = 0
+            )
+            // Fresh KV cache for every turn so Agent chat and Import classification never bleed into each other
+            runCatching { LlamaBridge.sessionReset() }
+
+            val messages = buildList<Pair<String, String>> {
                 if (systemPrompt.isNotBlank()) {
-                    add(mapOf("role" to "system", "content" to systemPrompt))
+                    add("system" to systemPrompt)
                 }
                 history.takeLast(6).forEach { turn ->
-                    add(mapOf("role" to if (turn.role == "user") "user" else "assistant", "content" to turn.content))
+                    add((if (turn.role == "user") "user" else "assistant") to turn.content)
                 }
-                add(mapOf("role" to "user", "content" to userPrompt))
+                add("user" to userPrompt)
             }
 
-            val formattedPrompt = runCatching {
-                llama.getFormattedChat(ctxId, messages, "").firstOrNull().orEmpty()
-            }.getOrDefault("").ifBlank {
-                buildChatMlFallback(systemPrompt, history, userPrompt)
-            }
+            val formattedPrompt = buildFastNativePrompt(
+                arch = loadedModelArch,
+                messages = messages,
+                applyNativeTemplate = { msgs ->
+                    runCatching { LlamaBridge.applyChatTemplate(msgs, addAssistantPrefix = true) }.getOrNull()
+                }
+            )
 
             val startNanos = System.nanoTime()
             val accumulated = StringBuilder()
             var tokenCount = 0
 
-            activeTokenSink = { token ->
-                if (token.isNotEmpty()) {
-                    accumulated.append(token)
-                    tokenCount++
-                    onToken(token)
-                }
-            }
-
             try {
-                val completionParams = mapOf<String, Any>(
-                    "prompt" to formattedPrompt,
-                    "n_predict" to maxTokens.coerceIn(256, 2048),
-                    "temperature" to temperature.coerceIn(0.05f, 1.2f).toDouble(),
-                    "top_k" to 40,
-                    "top_p" to 0.9,
-                    "min_p" to 0.05,
-                    "penalty_repeat" to 1.08,
-                    "emit_partial_completion" to true,
-                    "stop" to listOf("<|im_end|>", "<|eot_id|>", "</s>", "<|end|>", "<|endoftext|>")
+                runNativeStreamCancellable(
+                    prompt = formattedPrompt,
+                    onRawDelta = { rawDelta ->
+                        tokenCount++
+                        rawDelta
+                    },
+                    onCleanDelta = { clean ->
+                        accumulated.append(clean)
+                        onToken(clean)
+                    }
                 )
 
-                val result = llama.launchCompletion(ctxId, completionParams)
-                val finalText = accumulated.toString().ifBlank {
-                    (result?.get("text") as? String).orEmpty()
-                }.trim()
-
+                val finalText = accumulated.toString().trim()
                 val elapsedSec = ((System.nanoTime() - startNanos) / 1_000_000_000.0).coerceAtLeast(0.05)
                 val approxTokens = tokenCount.toDouble().coerceAtLeast(finalText.length / 4.0)
                 val tps = approxTokens / elapsedSec
@@ -544,7 +700,7 @@ class LocalModelManager(
                 scheduleIdleUnload(idleUnloadSeconds)
                 finalText to tps
             } catch (e: CancellationException) {
-                runCatching { llama.stopCompletion(ctxId) }
+                runCatching { LlamaBridge.nativeCancelGenerate() }
                 _engineState.value = LocalEngineState.Loaded(model.id, model.displayName)
                 scheduleIdleUnload(idleUnloadSeconds)
                 throw e
@@ -552,24 +708,81 @@ class LocalModelManager(
                 Log.e("LocalModelManager", "Native GGUF completion failed", e)
                 releaseLocked()
                 throw e
-            } finally {
-                activeTokenSink = null
             }
         }
+    }
+
+    private suspend fun runNativeStreamCancellable(
+        prompt: String,
+        onRawDelta: (String) -> String,
+        onCleanDelta: (String) -> Unit
+    ) = suspendCancellableCoroutine<Unit> { cont ->
+        val completed = AtomicBoolean(false)
+        val filter = StreamingTokenFilter(
+            onEmit = onCleanDelta,
+            onStopDetected = {
+                runCatching { LlamaBridge.nativeCancelGenerate() }
+            }
+        )
+
+        cont.invokeOnCancellation {
+            completed.set(true)
+            runCatching { LlamaBridge.nativeCancelGenerate() }
+        }
+
+        val callback = object : GenStream {
+            override fun onDelta(text: String) {
+                if (!completed.get() && text.isNotEmpty()) {
+                    filter.onDelta(onRawDelta(text))
+                }
+            }
+
+            override fun onComplete() {
+                filter.finish()
+                if (completed.compareAndSet(false, true) && cont.isActive) {
+                    cont.resume(Unit)
+                }
+            }
+
+            override fun onError(message: String) {
+                filter.finish()
+                if (completed.compareAndSet(false, true) && cont.isActive) {
+                    cont.resumeWithException(IllegalStateException(message.ifBlank { "Native generation error" }))
+                }
+            }
+        }
+
+        // Run native blocking stream on a dedicated worker thread so coroutine cancellation interrupts promptly
+        val worker = Thread({
+            try {
+                LlamaBridge.generateStream(prompt, callback)
+                // Safeguard in case native side returns without invoking onComplete/onError
+                filter.finish()
+                if (completed.compareAndSet(false, true) && cont.isActive) {
+                    cont.resume(Unit)
+                }
+            } catch (t: Throwable) {
+                if (completed.compareAndSet(false, true) && cont.isActive) {
+                    cont.resumeWithException(t)
+                }
+            }
+        }, "LibreSave-LlamaGen")
+        worker.isDaemon = true
+        worker.start()
     }
 
     private data class InitAttemptConfig(
         val label: String,
         val useMmap: Boolean,
+        val flashAttention: Boolean,
         val nCtx: Int,
         val nBatch: Int,
         val nThreads: Int
     )
 
-    private fun ensureModelLoadedLocked(model: LocalModelEntity, file: File, threads: Int): Int {
-        val currentCtx = activeContextId
-        if (currentCtx != null && loadedModelPath == file.absolutePath && loadedThreads == threads) {
-            return currentCtx
+    private fun ensureModelLoadedLocked(model: LocalModelEntity, file: File, threads: Int) {
+        if (modelLoaded && loadedModelPath == file.absolutePath && loadedRequestedThreads == threads) {
+            return
         }
         releaseLocked()
 
@@ -580,85 +793,79 @@ class LocalModelManager(
         val arch = meta.architecture ?: "unknown"
         if (!meta.isSupportedByEmbeddedRuntime) {
             error(
-                "${model.displayName} uses architecture '$arch', which is not supported by the embedded llama.cpp engine. Download Qwen3-1.7B or LFM2.5-1.2B in Settings -> On-Device Models."
+                "${model.displayName} uses architecture '$arch', which is not supported by the embedded llama.cpp engine. Download LFM3-1.7B or K2 Horizon 0.9B in Settings -> On-Device Models."
             )
         }
 
         _engineState.value = LocalEngineState.Loading(model.displayName)
 
-        // 2. Compute safe RAM-aware context & batch sizes
+        // 2. Compute fast RAM-aware context & batch sizes (Flash Attention halves KV memory)
         val availMb = availableRamMb()
         val (safeCtx, safeBatch) = when {
-            availMb < 1536L -> 1024 to 128
-            availMb < 3072L -> 2048 to 256
+            availMb < 1536L -> 2048 to 256
+            availMb < 3072L -> 3072 to 512
             else -> 4096 to 512
         }
         val modelCtxCap = meta.contextLength?.coerceAtLeast(512) ?: 4096
         val targetCtx = safeCtx.coerceAtMost(modelCtxCap)
 
-        // 3. Progressive 3-attempt fallback ladder for OEM mmap / low-RAM quirks
+        // 3. Progressive 3-attempt fallback ladder for OEM mmap / flash-attn / low-RAM quirks
         val attempts = listOf(
-            InitAttemptConfig("mmap+adaptive", useMmap = true, nCtx = targetCtx, nBatch = safeBatch, nThreads = threads),
-            InitAttemptConfig("nommap+2k", useMmap = false, nCtx = targetCtx.coerceAtMost(2048), nBatch = 128, nThreads = threads),
-            InitAttemptConfig("safe-1k", useMmap = false, nCtx = targetCtx.coerceAtMost(1024), nBatch = 64, nThreads = 2)
+            InitAttemptConfig("mmap+fa+adaptive", useMmap = true, flashAttention = true, nCtx = targetCtx, nBatch = safeBatch, nThreads = threads),
+            InitAttemptConfig("nommap+fa+2k", useMmap = false, flashAttention = true, nCtx = targetCtx.coerceAtMost(2048), nBatch = 256, nThreads = threads),
+            InitAttemptConfig("safe-1k", useMmap = false, flashAttention = false, nCtx = targetCtx.coerceAtMost(1024), nBatch = 64, nThreads = 2)
         )
 
-        val uriString = Uri.fromFile(file).toString()
         var lastError: String? = null
 
         for (attempt in attempts) {
-            var pfd: ParcelFileDescriptor? = null
-            var detached = false
             try {
-                pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                val fd = pfd.detachFd()
-                detached = true
-                pfd = null
-
-                val initParams = mapOf<String, Any>(
-                    "model" to uriString,
-                    "model_fd" to fd,
-                    "use_mmap" to attempt.useMmap,
-                    "use_mlock" to false,
-                    "n_ctx" to attempt.nCtx,
-                    "n_batch" to attempt.nBatch,
-                    "n_threads" to attempt.nThreads,
-                    "n_gpu_layers" to 0,
-                    "embedding" to false,
-                    "vocab_only" to false
+                LlamaBridge.updateGenerateParams(
+                    temperature = 0.25f,
+                    maxTokens = 1024,
+                    topP = 0.9f,
+                    topK = 40,
+                    repeatPenalty = 1.08f,
+                    contextLength = attempt.nCtx,
+                    numThreads = attempt.nThreads,
+                    useMmap = attempt.useMmap,
+                    flashAttention = attempt.flashAttention,
+                    batchSize = attempt.nBatch,
+                    gpuLayers = 0
                 )
 
-                val res = llama.startEngine(initParams) { token ->
-                    activeTokenSink?.invoke(token)
-                }
-                val ctxId = (res?.get("contextId") as? Number)?.toInt()
-                if (ctxId != null && ctxId >= 0) {
-                    activeContextId = ctxId
+                val ok = LlamaBridge.initGenerateModel(file.absolutePath)
+                if (ok) {
+                    modelLoaded = true
                     loadedModelId = model.id
                     loadedModelPath = file.absolutePath
-                    loadedThreads = threads
+                    loadedModelArch = arch.lowercase(Locale.US)
+                    loadedThreads = attempt.nThreads
+                    loadedRequestedThreads = threads
+                    loadedContextLength = attempt.nCtx
+                    loadedUseMmap = attempt.useMmap
+                    loadedFlashAttn = attempt.flashAttention
+                    loadedBatchSize = attempt.nBatch
                     _engineState.value = LocalEngineState.Loaded(model.id, model.displayName)
                     Log.i(
                         "LocalModelManager",
-                        "Loaded native GGUF ${model.displayName} (arch=$arch, attempt=${attempt.label}, ctx=$ctxId, n_ctx=${attempt.nCtx}, availRam=${availMb}MB)"
+                        "Loaded native GGUF ${model.displayName} via Llamatik 2.6.0 (arch=$arch, attempt=${attempt.label}, n_ctx=${attempt.nCtx}, batch=${attempt.nBatch}, threads=${attempt.nThreads}, fa=${attempt.flashAttention}, availRam=${availMb}MB)"
                     )
-                    return ctxId
+                    return
                 }
-                lastError = "${attempt.label}: engine returned null context"
+                runCatching { LlamaBridge.shutdown() }
+                lastError = "${attempt.label}: initGenerateModel returned false"
             } catch (e: Throwable) {
+                runCatching { LlamaBridge.shutdown() }
                 lastError = "${attempt.label}: ${e.localizedMessage ?: e.javaClass.simpleName}"
                 Log.w("LocalModelManager", "GGUF init attempt '${attempt.label}' failed for ${model.displayName}", e)
-            } finally {
-                if (!detached) {
-                    runCatching { pfd?.close() }
-                }
             }
         }
 
         _engineState.value = LocalEngineState.Standby
         error(
             "Could not initialize ${model.displayName} (arch=$arch, ABI=${primaryAbi()}, free RAM=${availMb}MB). " +
-                "Last error: ${lastError ?: "native init returned null"}. Try closing background apps or using the smaller LFM2.5-1.2B preset."
+                "Last error: ${lastError ?: "native init returned false"}. Try closing background apps or using the lighter K2 Horizon 0.9B preset."
         )
     }
 
@@ -687,15 +894,15 @@ class LocalModelManager(
     }
 
     private fun releaseLocked() {
-        val ctxId = activeContextId
-        if (ctxId != null) {
-            runCatching { llama.releaseContext(ctxId) }
-            Log.i("LocalModelManager", "Released native GGUF context (ctx=$ctxId) to save battery/RAM")
+        if (modelLoaded) {
+            runCatching { LlamaBridge.nativeCancelGenerate() }
+            runCatching { LlamaBridge.shutdown() }
+            Log.i("LocalModelManager", "Released native GGUF engine to save battery/RAM")
         }
-        activeContextId = null
+        modelLoaded = false
         loadedModelId = null
         loadedModelPath = null
-        activeTokenSink = null
+        loadedModelArch = null
         _engineState.value = LocalEngineState.Standby
     }
 
@@ -707,16 +914,13 @@ class LocalModelManager(
 
     private fun resolveHuggingFaceGguf(model: LocalModelEntity): ResolvedGguf {
         val candidateRepos = when (model.id) {
-            LibreSaveDatabase.MODEL_QWEN3_ID -> listOf(
-                "mradermacher/Huihui-Qwen3-1.7B-abliterated-v2-GGUF",
-                "mradermacher/Qwen3-1.7B-uncensored-GGUF",
-                "ElementMerc/qwen3-1.7b-uncensored-GGUF",
-                "swittk/Qwen3-1.7B-abliterated-Q4_K_M-GGUF"
+            LibreSaveDatabase.MODEL_LFM3_ID -> listOf(
+                "AtomicChat/LFM3-1.7B-Uncensored-GGUF",
+                "LiquidAI/LFM3-1.7B-GGUF"
             )
-            LibreSaveDatabase.MODEL_LFM25_ID -> listOf(
-                "zaakirio/LFM2.5-1.2B-Instruct-Uncensored-GGUF",
-                "mradermacher/Huihui-LFM2.5-1.2B-Instruct-abliterated-GGUF",
-                "mlabonne/Qwen3-0.6B-abliterated-GGUF"
+            LibreSaveDatabase.MODEL_K2_ID -> listOf(
+                "mradermacher/K2-Horizon-0.9B-heretic-i1-GGUF",
+                "mradermacher/K2-Horizon-0.9B-GGUF"
             )
             else -> listOf(model.modelIdentifier)
         }.filter { it.contains("/") }
@@ -752,7 +956,10 @@ class LocalModelManager(
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
                         val path = o.optString("path", "")
-                        if (path.lowercase(Locale.US).endsWith(".gguf") && !path.contains("mmproj", ignoreCase = true)) {
+                        if (path.lowercase(Locale.US).endsWith(".gguf") &&
+                            !path.contains("mmproj", ignoreCase = true) &&
+                            !path.contains("imatrix", ignoreCase = true)
+                        ) {
                             val size = o.optLong("size", o.optJSONObject("lfs")?.optLong("size", 0L) ?: 0L)
                             ggufEntries.add(path to size)
                         }
@@ -762,6 +969,7 @@ class LocalModelManager(
                         return@use
                     }
                     val picked = ggufEntries.firstOrNull { it.first.contains("Q4_K_M", ignoreCase = true) }
+                        ?: ggufEntries.firstOrNull { it.first.contains("IQ4_NL", ignoreCase = true) }
                         ?: ggufEntries.firstOrNull { it.first.contains("IQ4_XS", ignoreCase = true) }
                         ?: ggufEntries.firstOrNull { it.first.contains("Q4_0", ignoreCase = true) }
                         ?: ggufEntries.firstOrNull { it.first.contains("Q4", ignoreCase = true) }
@@ -779,6 +987,14 @@ class LocalModelManager(
                 lastError = e.localizedMessage
             }
         }
+        // Fallback to direct verified URL stored on the model preset if HF Tree API is rate-limited
+        if (model.downloadUrl.startsWith("https://") && model.downloadUrl.endsWith(".gguf")) {
+            return ResolvedGguf(
+                fileName = model.downloadUrl.substringAfterLast("/"),
+                downloadUrl = model.downloadUrl,
+                expectedBytes = 0L
+            )
+        }
         error("Could not find a 4-bit GGUF file automatically (${lastError ?: "network error"}). You can also tap Import .gguf File.")
     }
 
@@ -790,22 +1006,52 @@ class LocalModelManager(
         }.getOrNull()
     }
 
-    private fun buildChatMlFallback(
-        systemPrompt: String,
-        history: List<AiChatTurn>,
-        userPrompt: String
-    ): String {
-        val sb = StringBuilder()
-        if (systemPrompt.isNotBlank()) {
-            sb.append("<|im_start|>system\n").append(systemPrompt).append("<|im_end|>\n")
+    companion object {
+        /**
+         * Formats chat history using the GGUF's embedded Jinja template first, then closes any empty
+         * `<think>` or `<ifm|think>` prefill tag so mobile responses start immediately at full speed.
+         */
+        internal fun buildFastNativePrompt(
+            arch: String?,
+            messages: List<Pair<String, String>>,
+            applyNativeTemplate: (List<Pair<String, String>>) -> String?
+        ): String {
+            val nativeFormatted = applyNativeTemplate(messages)?.takeIf { it.isNotBlank() }
+            val rawPrompt = nativeFormatted ?: buildArchitectureFallbackPrompt(arch, messages)
+            val trimmedEnd = rawPrompt.trimEnd()
+            return when {
+                trimmedEnd.endsWith("<ifm|think>") -> "$trimmedEnd\n</ifm|think>\n"
+                trimmedEnd.endsWith("<think>") -> "$trimmedEnd</think>\n"
+                else -> rawPrompt
+            }
         }
-        history.takeLast(4).forEach { turn ->
-            val role = if (turn.role == "user") "user" else "assistant"
-            sb.append("<|im_start|>").append(role).append("\n").append(turn.content).append("<|im_end|>\n")
+
+        internal fun buildArchitectureFallbackPrompt(
+            arch: String?,
+            messages: List<Pair<String, String>>
+        ): String {
+            val cleanArch = arch?.trim()?.lowercase(Locale.US).orEmpty()
+            val sb = StringBuilder()
+            if (cleanArch == "k2-horizon" || cleanArch == "k2_horizon") {
+                messages.forEach { (role, content) ->
+                    sb.append("<|ifm|im_start|>").append(role).append("\n")
+                        .append(content).append("<|ifm|im_end|>")
+                }
+                sb.append("<|ifm|im_start|>assistant\n<ifm|think>\n")
+                return sb.toString()
+            }
+            messages.forEach { (role, content) ->
+                sb.append("<|im_start|>").append(role).append("\n")
+                if (role == "assistant" && cleanArch == "lfm3") {
+                    sb.append("<think></think>")
+                }
+                sb.append(content).append("<|im_end|>\n")
+            }
+            sb.append("<|im_start|>assistant\n")
+            if (cleanArch == "lfm3") {
+                sb.append("<think></think>")
+            }
+            return sb.toString()
         }
-        sb.append("<|im_start|>user\n").append(userPrompt).append("<|im_end|>\n")
-        sb.append("<|im_start|>assistant\n")
-        return sb.toString()
     }
 }
-

@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Key
@@ -47,6 +48,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -91,7 +93,9 @@ import com.example.data.prefs.AppSettings
 import com.example.data.prefs.ThemeMode
 import com.example.data.sync.ServerBackupClient
 import com.example.ui.components.MarkdownText
+import com.example.ui.components.ResetWorkspaceDialog
 import com.example.ui.components.SectionCard
+import com.example.ui.components.WorkspaceResetCounts
 import com.example.ui.components.incomeColor
 import com.example.ui.components.rememberShakeController
 import com.example.ui.components.rubberBandOverscroll
@@ -406,8 +410,18 @@ internal fun AccountBackupSubScreen(
     viewModel: LibreSaveViewModel
 ) {
     val context = LocalContext.current
+    val transactions by viewModel.transactions.collectAsStateWithLifecycle()
+    val recentAlerts by viewModel.recentAlerts.collectAsStateWithLifecycle()
+    val subscriptions by viewModel.subscriptions.collectAsStateWithLifecycle()
+    val rules by viewModel.rules.collectAsStateWithLifecycle()
+    val memories by viewModel.memories.collectAsStateWithLifecycle()
+    val ignoredRules by viewModel.ignoredAlertRules.collectAsStateWithLifecycle()
+    val categories by viewModel.categories.collectAsStateWithLifecycle()
+    val chatMessages by viewModel.chatMessages.collectAsStateWithLifecycle()
+
     var signIn16Input by remember { mutableStateOf("") }
     var signInError by remember { mutableStateOf(false) }
+    var showResetDialog by remember { mutableStateOf(false) }
     val signInShake = rememberShakeController()
 
     val exportJsonLauncher = rememberLauncherForActivityResult(
@@ -629,6 +643,71 @@ internal fun AccountBackupSubScreen(
                 }
             }
         }
+
+        item(key = "reset_workspace_card") {
+            SectionCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Filled.DeleteSweep,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("Reset & Start Fresh", style = MaterialTheme.typography.titleMedium)
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Clear all ledger history and alert logs, or wipe everything to re-upload clean statements. AI keys and downloaded models stay safe.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = { showResetDialog = true },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_reset_workspace_btn")
+                ) {
+                    Icon(Icons.Filled.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Clear Ledger & History")
+                }
+            }
+        }
+    }
+
+    if (showResetDialog) {
+        ResetWorkspaceDialog(
+            counts = WorkspaceResetCounts(
+                transactions = transactions.size,
+                alertLogs = recentAlerts.size,
+                subscriptions = subscriptions.size,
+                merchantRules = rules.size,
+                memories = memories.size,
+                ignoreRules = ignoredRules.size,
+                customCategories = categories.count { !it.isDefault },
+                chatMessages = chatMessages.size
+            ),
+            onDismiss = { showResetDialog = false },
+            onConfirm = { clearTxs, clearAlerts, clearRules, clearMems, clearIgnore, clearSubs, clearCats, clearChat ->
+                showResetDialog = false
+                viewModel.resetWorkspace(
+                    clearTransactions = clearTxs,
+                    clearAlertLogs = clearAlerts,
+                    clearMerchantRules = clearRules,
+                    clearMemories = clearMems,
+                    clearIgnoreRules = clearIgnore,
+                    clearSubscriptions = clearSubs,
+                    clearCustomCategories = clearCats,
+                    clearChatHistory = clearChat
+                )
+            }
+        )
     }
 }
 

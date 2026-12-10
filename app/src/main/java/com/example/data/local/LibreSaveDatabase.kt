@@ -49,17 +49,17 @@ abstract class LibreSaveDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: LibreSaveDatabase? = null
 
-        const val MODEL_QWEN3_ID = "qwen3_1_7b_uncensored_q4"
-        const val MODEL_LFM25_ID = "lfm2_5_1_2b_uncensored_q4"
+        const val MODEL_LFM3_ID = "lfm3_1_7b_uncensored_q4"
+        const val MODEL_K2_ID = "k2_horizon_0_9b_heretic_q4"
 
-        // Legacy incompatible preset IDs migrated cleanly on upgrade (user-imported custom GGUFs are untouched)
+        // Legacy preset IDs migrated cleanly on upgrade (user-imported custom GGUFs are untouched)
         val legacyLocalModelIds: Set<String> = setOf(
             "lfm3_1_7b_heretic_q4_mp",
             "k2_horizon_0_9b_abliterated_q4_mp",
             "lfm3_1_7b_heretic_q4_gguf",
             "k2_horizon_0_9b_abliterated_q4_gguf",
-            "lfm3_1_7b_uncensored_q4",
-            "k2_horizon_0_9b_heretic_q4"
+            "qwen3_1_7b_uncensored_q4",
+            "lfm2_5_1_2b_uncensored_q4"
         )
 
         /**
@@ -182,26 +182,26 @@ abstract class LibreSaveDatabase : RoomDatabase() {
 
         val defaultLocalModels: List<LocalModelEntity> = listOf(
             LocalModelEntity(
-                id = MODEL_QWEN3_ID,
-                displayName = "Qwen3-1.7B",
+                id = MODEL_LFM3_ID,
+                displayName = "LFM3-1.7B",
                 variantTag = "Uncensored",
                 quantization = "4-bit Q4_K_M · ~1.1 GB",
                 runtimeType = LocalRuntimeType.NATIVE_GGUF,
-                modelIdentifier = "mradermacher/Huihui-Qwen3-1.7B-abliterated-v2-GGUF",
-                downloadUrl = "",
+                modelIdentifier = "AtomicChat/LFM3-1.7B-Uncensored-GGUF",
+                downloadUrl = "https://huggingface.co/AtomicChat/LFM3-1.7B-Uncensored-GGUF/resolve/main/LFM3-1.7B-Uncensored-AD-Q4_K_M.gguf",
                 status = ModelDownloadStatus.NOT_DOWNLOADED,
-                notes = "Verified qwen3 GGUF · best reasoning & finance chat"
+                notes = "Liquid AI LFM3 tri-hybrid GGUF · fast long-context reasoning"
             ),
             LocalModelEntity(
-                id = MODEL_LFM25_ID,
-                displayName = "LFM2.5-1.2B",
-                variantTag = "Uncensored",
-                quantization = "4-bit Q4_K_M · ~730 MB",
+                id = MODEL_K2_ID,
+                displayName = "K2 Horizon 0.9B",
+                variantTag = "Heretic",
+                quantization = "4-bit Q4_K_M · ~635 MB",
                 runtimeType = LocalRuntimeType.NATIVE_GGUF,
-                modelIdentifier = "zaakirio/LFM2.5-1.2B-Instruct-Uncensored-GGUF",
-                downloadUrl = "",
+                modelIdentifier = "mradermacher/K2-Horizon-0.9B-heretic-i1-GGUF",
+                downloadUrl = "https://huggingface.co/mradermacher/K2-Horizon-0.9B-heretic-i1-GGUF/resolve/main/K2-Horizon-0.9B-heretic.i1-Q4_K_M.gguf",
                 status = ModelDownloadStatus.NOT_DOWNLOADED,
-                notes = "Verified lfm2 GGUF · fastest speed & lowest RAM"
+                notes = "Ultra-fast 0.9B Heretic GGUF · lowest RAM & instant speed"
             )
         )
     }

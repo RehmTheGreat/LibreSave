@@ -1,23 +1,34 @@
 package com.example
 
+import androidx.room.Room
+import com.example.ai.AgentActionExecutor
 import com.example.ai.ChatGptOAuthManager
 import com.example.ai.FinancialAgentEngine
 import com.example.ai.GgufHeaderInspector
+import com.example.ai.LocalModelManager
+import com.example.ai.ProposedAgentAction
+import com.example.ai.StreamingTokenFilter
 import com.example.capture.BankAlertParser
+import com.example.data.local.LibreSaveDatabase
 import com.example.data.model.MerchantRuleEntity
+import com.example.data.model.RawAlertEntity
 import com.example.data.model.SubscriptionCycle
 import com.example.data.model.SubscriptionEntity
 import com.example.data.model.SubscriptionStatus
 import com.example.data.model.TransactionEntity
 import com.example.data.model.TxSource
 import com.example.data.model.TxType
+import com.example.data.prefs.AppSettingsRepository
 import com.example.data.repository.LedgerRepository
+import com.example.data.repository.TransactionFilter
 import com.example.parser.StatementParser
 import com.example.ui.components.InlineMarkdownSpan
 import com.example.ui.components.MarkdownBlock
 import com.example.ui.components.parseInlineMarkdown
 import com.example.ui.components.parseMarkdownBlocks
 import com.example.updater.VersionComparator
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -27,6 +38,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
@@ -253,29 +265,40 @@ class LibreSaveCoreUnitTest {
 
     @Test
     fun parsesValidGgufV3HeaderAndChecksRuntimeArchitectureSupport() {
-        val bytes = buildSyntheticGgufV3(
-            architecture = "qwen3",
-            name = "Qwen3-1.7B-Abliterated",
+        val lfm3Bytes = buildSyntheticGgufV3(
+            architecture = "lfm3",
+            name = "LFM3-1.7B-Uncensored",
             fileType = 15,
-            contextLength = 32768
+            contextLength = 262144
         )
-        val result = GgufHeaderInspector.inspectBytes(bytes)
-        assertTrue("Expected valid GGUF parse, got: ${result.exceptionOrNull()}", result.isSuccess)
-        val meta = result.getOrThrow()
-        assertEquals(3, meta.version)
-        assertEquals("qwen3", meta.architecture)
-        assertEquals("Qwen3-1.7B-Abliterated", meta.modelName)
-        assertEquals(15, meta.fileType)
-        assertEquals(32768, meta.contextLength)
-        assertTrue(meta.isSupportedByEmbeddedRuntime)
+        val lfm3Res = GgufHeaderInspector.inspectBytes(lfm3Bytes)
+        assertTrue("Expected valid LFM3 GGUF parse, got: ${lfm3Res.exceptionOrNull()}", lfm3Res.isSuccess)
+        val lfm3Meta = lfm3Res.getOrThrow()
+        assertEquals(3, lfm3Meta.version)
+        assertEquals("lfm3", lfm3Meta.architecture)
+        assertEquals("LFM3-1.7B-Uncensored", lfm3Meta.modelName)
+        assertEquals(15, lfm3Meta.fileType)
+        assertEquals(262144, lfm3Meta.contextLength)
+        assertTrue("LFM3 must be supported by Llamatik 2.6.0", lfm3Meta.isSupportedByEmbeddedRuntime)
 
-        // Unsupported architectures must be caught before native load
-        assertTrue(GgufHeaderInspector.isArchitectureSupported("lfm2"))
-        assertTrue(GgufHeaderInspector.isArchitectureSupported("qwen2"))
+        val k2Bytes = buildSyntheticGgufV3(
+            architecture = "k2-horizon",
+            name = "K2-Horizon-0.9B-heretic",
+            fileType = 15,
+            contextLength = 131072
+        )
+        val k2Meta = GgufHeaderInspector.inspectBytes(k2Bytes).getOrThrow()
+        assertEquals("k2-horizon", k2Meta.architecture)
+        assertEquals(131072, k2Meta.contextLength)
+        assertTrue("K2 Horizon must be supported by Llamatik 2.6.0", k2Meta.isSupportedByEmbeddedRuntime)
+
+        // Check supported & unsupported architectures
+        assertTrue(GgufHeaderInspector.isArchitectureSupported("lfm3"))
+        assertTrue(GgufHeaderInspector.isArchitectureSupported("k2-horizon"))
+        assertTrue(GgufHeaderInspector.isArchitectureSupported("k2_horizon"))
+        assertTrue(GgufHeaderInspector.isArchitectureSupported("qwen3"))
         assertTrue(GgufHeaderInspector.isArchitectureSupported("llama"))
-        assertFalse(GgufHeaderInspector.isArchitectureSupported("lfm3"))
-        assertFalse(GgufHeaderInspector.isArchitectureSupported("k2_horizon"))
-        assertFalse(GgufHeaderInspector.isArchitectureSupported("k2"))
+        assertFalse(GgufHeaderInspector.isArchitectureSupported("unknown_future_arch_v99"))
         assertFalse(GgufHeaderInspector.isArchitectureSupported(null))
     }
 
@@ -288,14 +311,48 @@ class LibreSaveCoreUnitTest {
         assertTrue(GgufHeaderInspector.inspectBytes(truncated).isFailure)
 
         val unsupportedArchBytes = buildSyntheticGgufV3(
-            architecture = "k2_horizon",
-            name = "K2-Horizon-0.9B",
+            architecture = "unknown_future_arch",
+            name = "Unsupported-Model",
             fileType = 15,
             contextLength = 8192
         )
         val parsed = GgufHeaderInspector.inspectBytes(unsupportedArchBytes).getOrThrow()
-        assertEquals("k2_horizon", parsed.architecture)
+        assertEquals("unknown_future_arch", parsed.architecture)
         assertFalse(parsed.isSupportedByEmbeddedRuntime)
+    }
+
+    @Test
+    fun formatsFastDirectPromptsAndSanitizesStreamingThinkAndStopTokens() {
+        val msgs = listOf("system" to "Be brief.", "user" to "How much did I spend?")
+
+        val k2Prompt = LocalModelManager.buildFastNativePrompt(
+            arch = "k2-horizon",
+            messages = msgs,
+            applyNativeTemplate = { null }
+        )
+        assertTrue(k2Prompt.contains("<|ifm|im_start|>user\nHow much did I spend?<|ifm|im_end|>"))
+        assertTrue(k2Prompt.endsWith("<ifm|think>\n</ifm|think>\n"))
+
+        val lfm3Prompt = LocalModelManager.buildFastNativePrompt(
+            arch = "lfm3",
+            messages = msgs,
+            applyNativeTemplate = { "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>" }
+        )
+        assertTrue(lfm3Prompt.endsWith("<think></think>\n"))
+
+        val emitted = StringBuilder()
+        var stopCalled = false
+        val filter = StreamingTokenFilter(
+            onEmit = { emitted.append(it) },
+            onStopDetected = { stopCalled = true }
+        )
+        // Stream across awkward partial tag splits
+        listOf("<ifm|", "think>internal ", "thought</ifm|", "think>\nYou spent ", "Rs 500.", "<|ifm|im_", "end|>ignored").forEach {
+            filter.onDelta(it)
+        }
+        filter.finish()
+        assertEquals("You spent Rs 500.", emitted.toString())
+        assertTrue(stopCalled)
     }
 
     // --- 5. Direction-Aware & Always-Ask Merchant Rule Matching Tests ---
@@ -538,6 +595,237 @@ class LibreSaveCoreUnitTest {
         val advanced = overdue.advanceBillingPast(baseNow)
         assertTrue("Advanced billing ($advanced) must be strictly after now ($baseNow)", advanced > baseNow)
         assertTrue("Advanced billing should not overshoot by more than 1 cycle", advanced - baseNow <= 30 * day)
+    }
+
+    // --- 9. Exclusive LFM3/K2 Presets, Universal Filtering, Polymorphic Agent Tools & Workspace Reset Undo ---
+
+    @Test
+    fun shipsOnlyLfm3AndK2HorizonPresetsAndRetiresLegacyModels() {
+        val ids = LibreSaveDatabase.defaultLocalModels.map { it.id }
+        assertEquals(
+            listOf(LibreSaveDatabase.MODEL_LFM3_ID, LibreSaveDatabase.MODEL_K2_ID),
+            ids
+        )
+        assertTrue("Qwen3 preset must be retired", "qwen3_1_7b_uncensored_q4" in LibreSaveDatabase.legacyLocalModelIds)
+        assertTrue("LFM2.5 preset must be retired", "lfm2_5_1_2b_uncensored_q4" in LibreSaveDatabase.legacyLocalModelIds)
+    }
+
+    @Test
+    fun filtersTransactionsAcrossAllDimensionsAndRejectsEmptyFilter() {
+        val t1 = TransactionEntity(
+            id = 1L, amountMinor = 1500L, type = TxType.EXPENSE,
+            merchant = "Coffee House", rawDescription = "POS COFFEE HOUSE",
+            categoryId = "food", timestampMillis = 1_750_000_000_000L,
+            source = TxSource.CSV, dedupeHash = "h1", needsReview = false
+        )
+        val t2 = TransactionEntity(
+            id = 2L, amountMinor = 9000L, type = TxType.NON_EXPENSE,
+            merchant = "Ali Raza", rawDescription = "RAAST ALI RAZA",
+            categoryId = "transfer", timestampMillis = 1_755_000_000_000L,
+            source = TxSource.SMS, dedupeHash = "h2", needsReview = true
+        )
+        val t3 = TransactionEntity(
+            id = 3L, amountMinor = 50000L, type = TxType.INCOME,
+            merchant = "Acme Payroll", rawDescription = "SALARY ACME",
+            categoryId = "salary", timestampMillis = 1_760_000_000_000L,
+            source = TxSource.PDF, dedupeHash = "h3", needsReview = false
+        )
+        val all = listOf(t1, t2, t3)
+
+        // Safety: empty filter matches nothing
+        assertTrue(LedgerRepository.filterTransactions(all, TransactionFilter()).isEmpty())
+        assertEquals(3, LedgerRepository.filterTransactions(all, TransactionFilter(all = true)).size)
+        assertEquals(listOf(t2), LedgerRepository.filterTransactions(all, TransactionFilter(pattern = "ali", source = TxSource.SMS)))
+        assertEquals(listOf(t2), LedgerRepository.filterTransactions(all, TransactionFilter(needsReview = true)))
+        assertEquals(listOf(t1, t2), LedgerRepository.filterTransactions(all, TransactionFilter(maxAmountMinor = 10000L)))
+        assertEquals(listOf(t3), LedgerRepository.filterTransactions(all, TransactionFilter(type = TxType.INCOME, fromDateMillis = 1_758_000_000_000L)))
+        assertEquals(listOf(t1, t3), LedgerRepository.filterTransactions(all, TransactionFilter(ids = setOf(1L, 3L))))
+    }
+
+    @Test
+    fun stripsStreamingActionsDetectsDestructiveFlagsAndAutoBatchesMultipleBlocks() {
+        val (partialClean, partialHasAction) = FinancialAgentEngine.stripActionBlocksForDisplay(
+            "Sure, clearing your ledger now.\n<<<ACTION {\"actionType\":\"WORKSPACE_RESET\""
+        )
+        assertEquals("Sure, clearing your ledger now.", partialClean)
+        assertTrue(partialHasAction)
+
+        val (plainClean, plainHasAction) = FinancialAgentEngine.stripActionBlocksForDisplay("Your budget looks healthy.")
+        assertEquals("Your budget looks healthy.", plainClean)
+        assertFalse(plainHasAction)
+
+        val resetJson = """{"actionType":"WORKSPACE_RESET","summary":"Clear ledger","payload":{"scope":"LEDGER_AND_LOGS"}}"""
+        val addJson = """{"actionType":"TRANSACTIONS","summary":"Log coffee","payload":{"op":"ADD","merchant":"Cafe","amount":5}}"""
+        val deleteJson = """{"actionType":"TRANSACTIONS","summary":"Delete SMS","payload":{"op":"DELETE","filter":{"source":"SMS"}}}"""
+        assertTrue(FinancialAgentEngine.isDestructiveActionJson(resetJson))
+        assertTrue(FinancialAgentEngine.isDestructiveActionJson(deleteJson))
+        assertFalse(FinancialAgentEngine.isDestructiveActionJson(addJson))
+
+        val ctx = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(ctx, LibreSaveDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val settingsRepo = AppSettingsRepository(ctx)
+            val repo = LedgerRepository(db, settingsRepo)
+            val oauth = ChatGptOAuthManager(settingsRepo)
+            val engine = FinancialAgentEngine(
+                repo,
+                settingsRepo,
+                com.example.ai.AiProviderRouter(
+                    repository = repo,
+                    localModelManager = LocalModelManager(ctx, repo),
+                    chatGptOAuthManager = oauth,
+                    modelCatalogFetcher = com.example.ai.ModelCatalogFetcher(settingsRepo, oauth)
+                )
+            )
+
+            val multiBlockResponse = """
+                I'll clear your CSV rows and update your cap.
+                <<<ACTION
+                ```json
+                {"actionType":"TRANSACTIONS","summary":"Delete CSV rows","payload":{"op":"DELETE","filter":{"source":"CSV"}}}
+                ```
+                >>>
+                <<<ACTION
+                {"actionType":"SETTINGS","summary":"Set cap to 3000","payload":{"monthlyCap":3000}}
+                >>>
+            """.trimIndent()
+            val (cleanText, action) = engine.extractProposedAction(multiBlockResponse)
+            assertEquals("I'll clear your CSV rows and update your cap.", cleanText)
+            assertNotNull(action)
+            assertEquals("BATCH", action!!.actionType)
+            assertEquals(2, action.payload.getJSONArray("actions").length())
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun executesPolymorphicToolsAndWorkspaceResetWithFullOneTapUndo() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(ctx, LibreSaveDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val settingsRepo = AppSettingsRepository(ctx)
+            val repo = LedgerRepository(db, settingsRepo)
+            repo.ensureSeeded()
+            val executor = AgentActionExecutor(
+                repository = repo,
+                settingsRepo = settingsRepo,
+                onReclassifyUncategorized = { 0 }
+            )
+
+            // 1. Add transactions via polymorphic TRANSACTIONS/ADD
+            val add1 = executor.execute(
+                ProposedAgentAction(
+                    actionType = "TRANSACTIONS",
+                    summary = "Log Foodpanda",
+                    payload = JSONObject(
+                        """{"op":"ADD","merchant":"Foodpanda","amount":12.50,"type":"EXPENSE","categoryId":"food","date":"2026-06-01"}"""
+                    )
+                )
+            ).getOrThrow()
+            assertNotNull(add1.undoSnapshotJson)
+
+            repo.addTransaction(
+                amountMinor = 4500L, type = TxType.EXPENSE, merchant = "Uber Ride",
+                categoryId = "other", source = TxSource.CSV, needsReview = true
+            )
+            repo.logRawAlert(
+                RawAlertEntity(
+                    sourceType = "SMS", sourceOrigin = "MEEZAN", title = "Meezan",
+                    body = "PKR 45 debited", status = "IMPORTED"
+                )
+            )
+            assertEquals(2, repo.getAllTransactionsOnce().size)
+            assertEquals(1, repo.getAllRawAlertsOnce().size)
+
+            // 2. Bulk update via TRANSACTIONS/UPDATE + filter, then undo
+            val updateRes = executor.execute(
+                ProposedAgentAction(
+                    actionType = "TRANSACTIONS",
+                    summary = "Categorize Uber as transport",
+                    payload = JSONObject(
+                        """{"op":"UPDATE","filter":{"pattern":"uber"},"set":{"categoryId":"transport","needsReview":false}}"""
+                    )
+                )
+            ).getOrThrow()
+            val uberAfter = repo.getAllTransactionsOnce().first { it.merchant == "Uber Ride" }
+            assertEquals("transport", uberAfter.categoryId)
+            assertFalse(uberAfter.needsReview)
+
+            executor.undo(updateRes.undoSnapshotJson!!).getOrThrow()
+            val uberReverted = repo.getAllTransactionsOnce().first { it.merchant == "Uber Ride" }
+            assertEquals("other", uberReverted.categoryId)
+            assertTrue(uberReverted.needsReview)
+
+            // 3. Compound BATCH: create custom category + merchant rule + subscription
+            val batchRes = executor.execute(
+                ProposedAgentAction(
+                    actionType = "BATCH",
+                    summary = "Setup category, rule & trial",
+                    payload = JSONObject().put(
+                        "actions",
+                        JSONArray()
+                            .put(JSONObject("""{"actionType":"CATEGORIES","summary":"Add Pets","payload":{"op":"ADD","name":"Pets","type":"EXPENSE"}}"""))
+                            .put(JSONObject("""{"actionType":"RULES","summary":"Save Uber rule","payload":{"target":"MERCHANT","op":"UPSERT","pattern":"uber","displayMerchant":"Uber","categoryId":"transport","txType":"EXPENSE"}}"""))
+                            .put(JSONObject("""{"actionType":"SUBSCRIPTIONS","summary":"Add Netflix","payload":{"op":"ADD","name":"Netflix","amount":15.99,"billingCycle":"MONTHLY"}}"""))
+                    )
+                )
+            ).getOrThrow()
+            assertTrue(repo.getAllCategoriesOnce().any { it.name == "Pets" && !it.isDefault })
+            assertEquals(1, repo.getAllRulesOnce().size)
+            assertEquals(1, repo.getAllSubscriptionsOnce().size)
+
+            // 4. WORKSPACE_RESET (LEDGER_AND_LOGS) wipes all transactions + alert logs while preserving rules & subs
+            val resetLedgerRes = executor.execute(
+                ProposedAgentAction(
+                    actionType = "WORKSPACE_RESET",
+                    summary = "Clear all ledger and alert logs",
+                    payload = JSONObject("""{"scope":"LEDGER_AND_LOGS"}""")
+                )
+            ).getOrThrow()
+            assertEquals(0, repo.getAllTransactionsOnce().size)
+            assertEquals(0, repo.getAllRawAlertsOnce().size)
+            assertEquals(1, repo.getAllRulesOnce().size)
+            assertEquals(1, repo.getAllSubscriptionsOnce().size)
+
+            // 5. 1-tap Undo restores ALL wiped transactions and alert logs!
+            executor.undo(resetLedgerRes.undoSnapshotJson!!).getOrThrow()
+            assertEquals(2, repo.getAllTransactionsOnce().size)
+            assertEquals(1, repo.getAllRawAlertsOnce().size)
+
+            // 6. FULL_FRESH_START wipes everything, and Undo restores everything!
+            val fullResetRes = executor.execute(
+                ProposedAgentAction(
+                    actionType = "WORKSPACE_RESET",
+                    summary = "Full fresh start",
+                    payload = JSONObject("""{"scope":"FULL_FRESH_START"}""")
+                )
+            ).getOrThrow()
+            assertEquals(0, repo.getAllTransactionsOnce().size)
+            assertEquals(0, repo.getAllRawAlertsOnce().size)
+            assertEquals(0, repo.getAllRulesOnce().size)
+            assertEquals(0, repo.getAllSubscriptionsOnce().size)
+            assertFalse(repo.getAllCategoriesOnce().any { !it.isDefault })
+
+            executor.undo(fullResetRes.undoSnapshotJson!!).getOrThrow()
+            assertEquals(2, repo.getAllTransactionsOnce().size)
+            assertEquals(1, repo.getAllRawAlertsOnce().size)
+            assertEquals(1, repo.getAllRulesOnce().size)
+            assertEquals(1, repo.getAllSubscriptionsOnce().size)
+            assertTrue(repo.getAllCategoriesOnce().any { it.name == "Pets" && !it.isDefault })
+
+            // 7. Undo the earlier BATCH cleanly removes category, rule & subscription
+            executor.undo(batchRes.undoSnapshotJson!!).getOrThrow()
+            assertEquals(0, repo.getAllRulesOnce().size)
+            assertEquals(0, repo.getAllSubscriptionsOnce().size)
+            assertFalse(repo.getAllCategoriesOnce().any { it.name == "Pets" })
+        } finally {
+            db.close()
+        }
     }
 
     // --- Helpers ---

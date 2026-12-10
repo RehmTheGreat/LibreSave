@@ -53,22 +53,25 @@ object GgufHeaderInspector {
     private const val MAX_STRING_BYTES = 64 * 1024
 
     /**
-     * Exact set of `general.architecture` strings compiled into `llamacpp-kotlin:0.4.0` (`librnllama*.so`).
-     * Architectures outside this set (e.g. `lfm3`, `k2_horizon`, `k2`) cannot load natively on this binary.
+     * Exact set of `general.architecture` strings compiled into Llamatik 2.6.0 (`libllama.so`, Dec 2026 llama.cpp),
+     * including native support for `lfm3` (LFM3-1.7B tri-hybrid) and `k2-horizon` / `k2_horizon` (K2 Horizon 0.9B).
      */
     val SUPPORTED_ARCHITECTURES: Set<String> = setOf(
-        "llama", "qwen2", "qwen2moe", "qwen3", "qwen3moe",
-        "gemma", "gemma2", "gemma3",
+        "lfm3", "lfm2", "lfm2moe",
+        "k2-horizon", "k2_horizon",
+        "llama", "llama4",
+        "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "qwen35moe",
+        "gemma", "gemma2", "gemma3", "gemma3n", "gemma4",
         "phi2", "phi3",
         "mistral", "mistral3",
         "deepseek", "deepseek2",
-        "smollm3", "lfm2",
-        "granite", "olmo", "olmo2",
+        "smollm3",
+        "granite", "granitehybrid", "olmo", "olmo2",
         "internlm2", "command-r", "starcoder2", "falcon", "mpt",
         "gpt2", "gptneox", "bloom", "baichuan",
-        "mamba", "rwkv6", "bailingmoe", "hunyuan", "exaone",
-        "cohere2", "glm4", "nemotron", "arcee", "seed_oss",
-        "gpt-oss", "minicpm3", "chameleon", "plamo", "jamba"
+        "mamba", "mamba2", "rwkv6", "rwkv7", "bailingmoe", "hunyuan", "exaone", "exaone4",
+        "cohere2", "glm4", "nemotron", "nemotron_h", "arcee", "seed_oss",
+        "gpt-oss", "minicpm3", "chameleon", "plamo", "plamo2", "jamba"
     )
 
     fun isArchitectureSupported(architecture: String?): Boolean {

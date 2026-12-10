@@ -40,8 +40,10 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -73,6 +75,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ai.FinancialAgentEngine
 import com.example.ai.LocalEngineState
 import com.example.data.model.ChatMessageEntity
 import com.example.ui.components.MarkdownText
@@ -119,11 +122,11 @@ fun AgentScreen(
 
     val quickPrompts = remember {
         listOf(
-            "Help me classify my uncategorized transactions",
+            "Clear all transactions and alert logs",
+            "Classify my uncategorized transactions",
             "Am I on track for my monthly cap?",
             "Track a free trial or subscription",
-            "Mark a family contact as Always Ask",
-            "Where can I cut 15% this month?"
+            "Bulk-edit or delete transactions by filter"
         )
     }
 
@@ -246,7 +249,7 @@ fun AgentScreen(
                         ) {
                             Text("Finance Agent", style = MaterialTheme.typography.titleLarge)
                             Text(
-                                text = "Ask about your spending cap, split mixed-purpose transfers, track subscriptions, or teach personal rules. Every applied change can be undone.",
+                                text = "Manage your ledger, bulk-edit or clear history, track subscriptions, and teach rules. Every applied action supports 1-tap Undo.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -295,6 +298,9 @@ fun AgentScreen(
                         is LocalEngineState.Loading -> "Loading ${st.modelName}..."
                         else -> activeBadge
                     }
+                    val (streamDisplayText, hasActionBlock) = remember(agentState.streamingBuffer) {
+                        FinancialAgentEngine.stripActionBlocksForDisplay(agentState.streamingBuffer)
+                    }
                     Surface(
                         shape = RoundedCornerShape(18.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -315,14 +321,39 @@ fun AgentScreen(
                                     color = MaterialTheme.colorScheme.primary
                                 )
                             }
-                            if (agentState.streamingBuffer.isNotBlank()) {
+                            if (streamDisplayText.isNotBlank()) {
                                 Spacer(Modifier.height(6.dp))
                                 SelectionContainer {
                                     MarkdownText(
-                                        markdown = agentState.streamingBuffer,
+                                        markdown = streamDisplayText,
                                         style = chatTextStyle,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
+                                }
+                            }
+                            if (hasActionBlock) {
+                                Spacer(Modifier.height(8.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Bolt,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = "Preparing action card...",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -722,10 +753,24 @@ private fun ChatBubbleItem(
                 runCatching { JSONObject(message.proposedActionJson).optString("summary", "Apply action") }
                     .getOrDefault("Apply action")
             }
+            val isDestructive = remember(message.proposedActionJson) {
+                FinancialAgentEngine.isDestructiveActionJson(message.proposedActionJson)
+            }
+            val showDestructiveStyle = isDestructive && !message.actionApplied && !message.actionDismissed
+            val cardContainer = if (showDestructiveStyle) {
+                MaterialTheme.colorScheme.errorContainer
+            } else {
+                MaterialTheme.colorScheme.secondaryContainer
+            }
+            val cardContent = if (showDestructiveStyle) {
+                MaterialTheme.colorScheme.onErrorContainer
+            } else {
+                MaterialTheme.colorScheme.onSecondaryContainer
+            }
             Spacer(Modifier.height(4.dp))
             Card(
                 shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                colors = CardDefaults.cardColors(containerColor = cardContainer),
                 modifier = Modifier.widthIn(max = 356.dp)
             ) {
                 Column(
@@ -734,22 +779,22 @@ private fun ChatBubbleItem(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            Icons.Filled.Bolt,
+                            imageVector = if (showDestructiveStyle) Icons.Filled.WarningAmber else Icons.Filled.Bolt,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            tint = cardContent,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "Proposed Action",
+                            text = if (showDestructiveStyle) "Destructive Action · 1-Tap Undo" else "Proposed Action",
                             style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                            color = cardContent
                         )
                     }
                     Text(
                         text = actionSummary,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                        color = cardContent
                     )
                     when {
                         message.actionApplied -> {
@@ -790,6 +835,14 @@ private fun ChatBubbleItem(
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 TactileButton(
                                     onClick = onApplyAction,
+                                    colors = if (showDestructiveStyle) {
+                                        ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.error,
+                                            contentColor = MaterialTheme.colorScheme.onError
+                                        )
+                                    } else {
+                                        ButtonDefaults.buttonColors()
+                                    },
                                     modifier = Modifier.testTag("apply_agent_action_${message.id}")
                                 ) {
                                     Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp))

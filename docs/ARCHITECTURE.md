@@ -16,10 +16,10 @@ LibreSaveViewModel (AndroidViewModel)
   ├─ LedgerDerivedState (computed off-main-thread on Dispatchers.Default)
   ├─ LedgerRepository (Room SQLite + JSON/CSV backup + dedupe)
   ├─ AppSettingsRepository (Jetpack DataStore Preferences)
-  ├─ FinancialAgentEngine (ledger context prompt, <<<ACTION>>>, classifier)
+  ├─ FinancialAgentEngine + AgentActionExecutor (full-DB context, 6 polymorphic tools + BATCH, 1-tap undo)
   │    └─ AiProviderRouter (Gemini BYOK / Groq / ChatGPT Codex / Custom / Native GGUF)
   │         ├─ ChatGptOAuthManager (127.0.0.1:1455 loopback PKCE S256)
-  │         └─ LocalModelManager (org.nehuatl.llamacpp.LlamaAndroid + HF Tree API)
+  │         └─ LocalModelManager (com.llamatik:core-android:2.6.0 LlamaBridge + GgufHeaderInspector)
   ├─ AlertIngestionManager (NotificationListenerService + BankSmsReceiver + 60d Scanner)
   └─ ServerBackupClient (HTTP/JSON client -> https://libresave.rehmthegreat.me)
 ```
@@ -76,14 +76,14 @@ Routes `streamChat(...)` across 5 backends with live token streaming and `tok/s`
 5. Exchanges `code` at `https://auth.openai.com/oauth/token`, extracts `chatgpt_account_id` and `email` from JWT claims, and saves to DataStore.
 
 ### Native Embedded GGUF Engine (`LocalModelManager`)
-- Uses **`io.github.ljcamargo:llamacpp-kotlin:0.4.0`** (`org.nehuatl.llamacpp.LlamaAndroid`), which automatically selects the fastest ARM64 native binary (`librnllama_v8_2_dotprod_i8mm.so` → `dotprod` → `i8mm` → `v8_2` → `v8` → `x86_64`).
-- **Auto-download:** Queries `https://huggingface.co/api/models/<repo>/tree/main`, picks `Q4_K_M` (falling back to `IQ4_XS` / `Q4_0` / `Q4`), streams to a `.part` file with live progress & cancel support, and verifies the 4-byte `GGUF` magic header before renaming.
-- **SAF Import:** Copies any user-selected `.gguf` file into `filesDir/gguf_models/`, validates the `GGUF` header, and registers it in `local_models`.
-- **Battery-Saving Lifecycle:**
+- Uses **`com.llamatik:core-android:2.6.0`** (`com.llamatik.core.platform.LlamaBridge`, Dec 2026 `llama.cpp`), which natively supports **`lfm3`** (LFM3-1.7B) and **`k2-horizon`** (K2 Horizon 0.9B) with Flash Attention and dynamic ARMv8.0 / v8.2 dotprod / v8.2 fp16 / v8.6 i8mm / v9.0 SVE / v9.2 SVE2 SIMD CPU backend dispatch.
+- **Auto-download:** Queries `https://huggingface.co/api/models/<repo>/tree/main`, picks `Q4_K_M` (falling back to `IQ4_XS` / `Q4_0` / `Q4`), streams to a `.part` file via `DownloadForegroundService` with live progress & cancel support, and validates GGUF v2/v3 header metadata (`GgufHeaderInspector`) before finalizing.
+- **SAF Import:** Copies any user-selected `.gguf` file into `filesDir/gguf_models/`, validates the GGUF header & architecture, and registers it in `local_models`.
+- **Battery-Saving & Fast Lifecycle:**
   - All native engine access is serialized via a Kotlin `Mutex`.
   - Models stay in `LocalEngineState.Standby` (0 MB RAM, 0 CPU) until actually prompted.
-  - On first prompt, opens a read-only `ParcelFileDescriptor` (`model_fd`), loads with `use_mmap = true`, `n_ctx = 4096`, `n_batch = 512`, `n_threads = settings.localCpuThreads` (default `4`), and formats prompts with `llama.getFormattedChat(...)` (ChatML fallback).
-  - Unloads automatically (`llama.releaseContext`) after `localIdleUnloadSeconds` (default `90s`), on leaving the Agent tab (`viewModel.onTabChanged`), or on app background (`MainActivity.onStop`).
+  - Uses RAM-scaled `n_ctx`/`n_batch`, 3-attempt mmap/no-mmap fallback loader, fast direct-answer chat templates, and `StreamingTokenFilter` to strip `<think>` / `<ifm|think>` blocks and stop tokens mid-stream.
+  - Unloads automatically (`LlamaBridge.shutdown()`) after `localIdleUnloadSeconds` (default `90s`), on leaving the Agent tab (`viewModel.onTabChanged`), or on app background (`MainActivity.onStop`).
 
 ---
 
@@ -92,9 +92,9 @@ Routes `streamChat(...)` across 5 backends with live token streaming and `tok/s`
 - **Bank Capture (`capture/`):** `BankNotificationListenerService` and `BankSmsReceiver` feed `AlertIngestionManager`, which parses amount, debit/credit direction, and merchant via `BankAlertParser`, applies learned `MerchantRuleEntity` rules, deduplicates, and logs to `raw_alerts`. `HistoricalSmsScanner` scans the last 60 days of SMS on demand.
 - **Statement Import (`parser/StatementParser.kt`):**
   - CSV: Full RFC-4180 parser with automatic column header detection and date/amount normalization.
-  - PDF: Extracts text streams heuristically and renders pages via Android `PdfRenderer` into JPEGs when multimodal AI extraction is needed.
-  - Interactive Clarification (`FinancialAgentEngine.classifyStatementRowsWithAi`): Applies existing rules first, groups remaining unknown narrations by normalized pattern, asks the active LLM to classify high-confidence items and generate concise questions for cryptic ones, and saves user answers as permanent rules.
-- **Agent Action Protocol (`FinancialAgentEngine`):** System prompt injects current month cap stats, category totals, rules, and last 35 transactions. When asked to mutate the ledger, the model emits a single `<<<ACTION {...} >>>` block (`ADD_TRANSACTION`, `RECATEGORIZE_MERCHANT`, `SET_MONTHLY_CAP`, `DELETE_TRANSACTION`), rendered as an inline **Apply / Dismiss** card in `AgentScreen`.
+  - PDF: Extracts text streams heuristically (with password-unlock support) and renders pages via Android `PdfRenderer` into JPEGs when multimodal AI extraction is needed.
+  - Interactive Clarification (`FinancialAgentEngine.classifyStatementRowsWithAi`): Applies existing rules first, groups remaining unknown narrations by normalized pattern, asks the active LLM to classify high-confidence items and generate concise questions for cryptic ones, and supports per-item splitting + `Always Ask` rules.
+- **Agent Action Protocol (`FinancialAgentEngine` + `AgentActionExecutor`):** System prompt injects full-database telemetry (all-time count, date span, sources, alert logs, rules, memories, subscriptions, and monthly cap stats) with compact mode for on-device GGUF models. Six polymorphic power tools (`TRANSACTIONS`, `RULES`, `SUBSCRIPTIONS`, `CATEGORIES`, `SETTINGS`, `WORKSPACE_RESET`) plus compound `BATCH` execute against the entire Room database with full 1-tap Undo snapshots, rendered as inline **Apply / Dismiss / Undo** cards in `AgentScreen` (with destructive warning styling where applicable).
 
 ---
 

@@ -101,7 +101,7 @@ data class AppSettings(
     val cachedCustomModelsJson: String = "[]",
 
     // On-device Native GGUF Inference
-    val activeLocalModelId: String = LibreSaveDatabase.MODEL_QWEN3_ID,
+    val activeLocalModelId: String = LibreSaveDatabase.MODEL_LFM3_ID,
     val localCpuThreads: Int = defaultCpuThreads(),
     val localIdleUnloadSeconds: Int = 90,
     val localMaxTokens: Int = 1024,
@@ -278,7 +278,7 @@ class AppSettingsRepository(private val context: Context) {
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
         val storedLocalId = prefs[Keys.ACTIVE_LOCAL_MODEL_ID]
         val cleanLocalId = if (storedLocalId.isNullOrBlank() || storedLocalId in LibreSaveDatabase.legacyLocalModelIds) {
-            LibreSaveDatabase.MODEL_QWEN3_ID
+            LibreSaveDatabase.MODEL_LFM3_ID
         } else {
             storedLocalId
         }

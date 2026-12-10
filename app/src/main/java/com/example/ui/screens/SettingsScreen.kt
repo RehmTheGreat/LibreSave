@@ -189,7 +189,7 @@ fun SettingsScreen(
                     val masked = "${settings.accountNumber16.take(4)} •••• ${settings.accountNumber16.takeLast(4)}"
                     "Signed in · $masked"
                 }
-                else -> "Optional 16-digit backup & local export"
+                else -> "Backup, local export & reset data"
             }
 
             val cloudSubtitle = buildList {
@@ -202,7 +202,7 @@ fun SettingsScreen(
             }
 
             val localSubtitle = if (downloadedCount == 0) {
-                "Download Qwen3-1.7B or LFM2.5-1.2B"
+                "Download LFM3-1.7B or K2 Horizon 0.9B"
             } else {
                 "$downloadedCount model${if (downloadedCount == 1) "" else "s"} downloaded"
             }

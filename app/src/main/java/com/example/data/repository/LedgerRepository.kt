@@ -59,16 +59,23 @@ class LedgerRepository(
             db.categoryDao().upsert(transferCat.copy(type = TxType.NON_EXPENSE))
         }
 
-        // Cleanly migrate legacy presets & recover interrupted downloads across app restarts
+        // Cleanly migrate legacy presets (including orphaned disk files) & recover interrupted downloads
         val existingModels = db.localModelDao().getAllOnce()
+        val defaultById = LibreSaveDatabase.defaultLocalModels.associateBy { it.id }
         existingModels.forEach { m ->
             if (m.id in LibreSaveDatabase.legacyLocalModelIds) {
-                // Remove incompatible legacy preset row (user-imported custom_*.gguf rows are untouched)
+                // Remove incompatible legacy preset row & disk file (user-imported custom_*.gguf rows are untouched)
+                if (m.localFilePath.isNotBlank()) {
+                    runCatching { File(m.localFilePath).delete() }
+                }
                 db.localModelDao().deleteById(m.id)
             } else if (m.status == ModelDownloadStatus.DOWNLOADING) {
                 db.localModelDao().updateDownloadState(m.id, ModelDownloadStatus.NOT_DOWNLOADED, 0, "", 0L)
             } else if (m.status == ModelDownloadStatus.READY && (m.localFilePath.isBlank() || !File(m.localFilePath).exists())) {
                 db.localModelDao().updateDownloadState(m.id, ModelDownloadStatus.NOT_DOWNLOADED, 0, "", 0L)
+            } else if (m.id in defaultById && m.status != ModelDownloadStatus.READY) {
+                // Keep undownloaded built-in preset URLs/labels in sync with latest app defaults
+                db.localModelDao().upsert(defaultById.getValue(m.id))
             }
         }
         val remainingIds = db.localModelDao().getAllOnce().map { it.id }.toSet()
@@ -130,26 +137,47 @@ class LedgerRepository(
 
     suspend fun deleteTransaction(id: Long) = db.transactionDao().deleteById(id)
 
+    suspend fun deleteTransactionsByIds(ids: List<Long>): Int {
+        if (ids.isEmpty()) return 0
+        var total = 0
+        ids.chunked(400).forEach { chunk ->
+            total += db.transactionDao().deleteByIds(chunk)
+        }
+        return total
+    }
+
+    suspend fun deleteAllTransactions() = db.transactionDao().deleteAll()
+
+    suspend fun reinsertTransactions(items: List<TransactionEntity>) {
+        items.forEach { db.transactionDao().upsert(it) }
+    }
+
     suspend fun deleteTransactionsMatchingPattern(pattern: String): Int {
         val clean = pattern.trim()
         if (clean.length < 2) return 0
         return db.transactionDao().deleteMatchingPattern(clean)
     }
 
-    suspend fun addCustomCategory(name: String, type: String, colorHex: Long, iconKey: String = "label") {
+    suspend fun addCustomCategory(name: String, type: String, colorHex: Long, iconKey: String = "label"): CategoryEntity {
         val slug = name.lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), "_").trim('_')
             .ifEmpty { "cat_${System.currentTimeMillis()}" }
-        db.categoryDao().upsert(
-            CategoryEntity(
-                id = slug,
-                name = name.trim(),
-                iconKey = iconKey,
-                colorHex = colorHex,
-                type = type,
-                isDefault = false
-            )
+        val entity = CategoryEntity(
+            id = slug,
+            name = name.trim(),
+            iconKey = iconKey,
+            colorHex = colorHex,
+            type = type,
+            isDefault = false
         )
+        db.categoryDao().upsert(entity)
+        return entity
     }
+
+    suspend fun upsertCategory(category: CategoryEntity) = db.categoryDao().upsert(category)
+
+    suspend fun deleteCustomCategory(id: String) = db.categoryDao().deleteCustom(id)
+
+    suspend fun deleteAllCustomCategories(): Int = db.categoryDao().deleteAllCustom()
 
     /**
      * Direction-aware, non-over-broad rule matching.
@@ -347,6 +375,103 @@ class LedgerRepository(
         db.rawAlertDao().updateStatus(id, status, linkedTxId)
 
     suspend fun clearAlerts() = db.rawAlertDao().clearAll()
+
+    suspend fun getAllRawAlertsOnce(): List<RawAlertEntity> = db.rawAlertDao().getAllOnce()
+
+    suspend fun reinsertRawAlerts(alerts: List<RawAlertEntity>) {
+        if (alerts.isNotEmpty()) db.rawAlertDao().insertAll(alerts)
+    }
+
+    suspend fun deleteAllRules() = db.merchantRuleDao().deleteAll()
+
+    suspend fun reinsertRules(rules: List<MerchantRuleEntity>) {
+        if (rules.isNotEmpty()) db.merchantRuleDao().upsertAll(rules)
+    }
+
+    suspend fun deleteAllMemories() = db.classificationMemoryDao().deleteAll()
+
+    suspend fun reinsertMemories(memories: List<ClassificationMemoryEntity>) {
+        if (memories.isNotEmpty()) db.classificationMemoryDao().insertAll(memories)
+    }
+
+    suspend fun deleteAllIgnoredAlertRules() = db.ignoredAlertRuleDao().deleteAll()
+
+    suspend fun reinsertIgnoredAlertRules(rules: List<IgnoredAlertRuleEntity>) {
+        if (rules.isNotEmpty()) db.ignoredAlertRuleDao().upsertAll(rules)
+    }
+
+    suspend fun deleteAllSubscriptions() = db.subscriptionDao().deleteAll()
+
+    suspend fun reinsertSubscriptions(subs: List<SubscriptionEntity>) {
+        if (subs.isNotEmpty()) db.subscriptionDao().upsertAll(subs)
+    }
+
+    /**
+     * Granular or complete start-from-scratch workspace reset.
+     * Leaves downloaded on-device GGUF models, cloud AI credentials, and 16-digit account intact.
+     */
+    suspend fun resetWorkspace(
+        clearTransactions: Boolean = false,
+        clearAlertLogs: Boolean = false,
+        clearMerchantRules: Boolean = false,
+        clearMemories: Boolean = false,
+        clearIgnoreRules: Boolean = false,
+        clearSubscriptions: Boolean = false,
+        clearCustomCategories: Boolean = false,
+        clearChatHistory: Boolean = false
+    ): WorkspaceResetSummary {
+        var txCount = 0
+        var alertCount = 0
+        var ruleCount = 0
+        var memoryCount = 0
+        var ignoreCount = 0
+        var subCount = 0
+        var customCatCount = 0
+        var chatCount = 0
+
+        if (clearTransactions) {
+            txCount = db.transactionDao().getAllOnce().size
+            db.transactionDao().deleteAll()
+        }
+        if (clearAlertLogs) {
+            alertCount = db.rawAlertDao().getAllOnce().size
+            db.rawAlertDao().clearAll()
+        }
+        if (clearMerchantRules) {
+            ruleCount = db.merchantRuleDao().getAllOnce().size
+            db.merchantRuleDao().deleteAll()
+        }
+        if (clearMemories) {
+            memoryCount = db.classificationMemoryDao().getAllOnce().size
+            db.classificationMemoryDao().deleteAll()
+        }
+        if (clearIgnoreRules) {
+            ignoreCount = db.ignoredAlertRuleDao().getAllOnce().size
+            db.ignoredAlertRuleDao().deleteAll()
+        }
+        if (clearSubscriptions) {
+            subCount = db.subscriptionDao().getAllOnce().size
+            db.subscriptionDao().deleteAll()
+            settingsRepo.update { it.copy(dismissedSubPatterns = emptySet()) }
+        }
+        if (clearCustomCategories) {
+            customCatCount = db.categoryDao().deleteAllCustom()
+        }
+        if (clearChatHistory) {
+            chatCount = db.chatMessageDao().getAllOnce().size
+            db.chatMessageDao().clearAll()
+        }
+        return WorkspaceResetSummary(
+            transactionsCleared = txCount,
+            alertsCleared = alertCount,
+            rulesCleared = ruleCount,
+            memoriesCleared = memoryCount,
+            ignoreRulesCleared = ignoreCount,
+            subscriptionsCleared = subCount,
+            customCategoriesCleared = customCatCount,
+            chatMessagesCleared = chatCount
+        )
+    }
 
     // --- Agent Chat Messages & Edit/Undo Support ---
 
@@ -750,7 +875,7 @@ class LedgerRepository(
             settingsRepo.update { current ->
                 val restoredLocalId = s.optString("activeLocalModelId", current.activeLocalModelId)
                 val safeLocalId = if (restoredLocalId in LibreSaveDatabase.legacyLocalModelIds) {
-                    LibreSaveDatabase.MODEL_QWEN3_ID
+                    LibreSaveDatabase.MODEL_LFM3_ID
                 } else {
                     restoredLocalId
                 }
@@ -874,6 +999,50 @@ class LedgerRepository(
                 .firstOrNull()
         }
 
+        fun filterTransactions(
+            all: List<TransactionEntity>,
+            filter: TransactionFilter
+        ): List<TransactionEntity> {
+            val hasCriteria = filter.all ||
+                filter.ids != null ||
+                !filter.pattern.isNullOrBlank() ||
+                !filter.type.isNullOrBlank() ||
+                !filter.categoryId.isNullOrBlank() ||
+                !filter.source.isNullOrBlank() ||
+                filter.needsReview != null ||
+                filter.fromDateMillis != null ||
+                filter.toDateMillis != null ||
+                filter.minAmountMinor != null ||
+                filter.maxAmountMinor != null
+            if (!hasCriteria) return emptyList()
+
+            val pat = filter.pattern?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+            val normPat = filter.pattern?.let { normalizePattern(it) }?.takeIf { it.length >= 2 }
+            val cleanType = filter.type?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }
+            val cleanCat = filter.categoryId?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+            val cleanSrc = filter.source?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }
+
+            return all.filter { tx ->
+                if (filter.ids != null && tx.id !in filter.ids) return@filter false
+                if (pat != null) {
+                    val hay = "${tx.merchant} ${tx.rawDescription} ${tx.note}".lowercase(Locale.US)
+                    val normHay = normalizePattern(hay)
+                    if (!hay.contains(pat) && (normPat == null || !normHay.contains(normPat))) {
+                        return@filter false
+                    }
+                }
+                if (cleanType != null && !tx.type.equals(cleanType, ignoreCase = true)) return@filter false
+                if (cleanCat != null && !tx.categoryId.equals(cleanCat, ignoreCase = true)) return@filter false
+                if (cleanSrc != null && !tx.source.equals(cleanSrc, ignoreCase = true)) return@filter false
+                if (filter.needsReview != null && tx.needsReview != filter.needsReview) return@filter false
+                if (filter.fromDateMillis != null && tx.timestampMillis < filter.fromDateMillis) return@filter false
+                if (filter.toDateMillis != null && tx.timestampMillis > filter.toDateMillis) return@filter false
+                if (filter.minAmountMinor != null && tx.amountMinor < filter.minAmountMinor) return@filter false
+                if (filter.maxAmountMinor != null && tx.amountMinor > filter.maxAmountMinor) return@filter false
+                true
+            }
+        }
+
         fun buildDedupeHash(
             amountMinor: Long,
             type: String,
@@ -891,6 +1060,45 @@ class LedgerRepository(
             val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
             return digest.joinToString("") { "%02x".format(it) }.take(32)
         }
+    }
+}
+
+data class TransactionFilter(
+    val all: Boolean = false,
+    val ids: Set<Long>? = null,
+    val pattern: String? = null,
+    val type: String? = null,
+    val categoryId: String? = null,
+    val source: String? = null,
+    val needsReview: Boolean? = null,
+    val fromDateMillis: Long? = null,
+    val toDateMillis: Long? = null,
+    val minAmountMinor: Long? = null,
+    val maxAmountMinor: Long? = null
+)
+
+data class WorkspaceResetSummary(
+    val transactionsCleared: Int = 0,
+    val alertsCleared: Int = 0,
+    val rulesCleared: Int = 0,
+    val memoriesCleared: Int = 0,
+    val ignoreRulesCleared: Int = 0,
+    val subscriptionsCleared: Int = 0,
+    val customCategoriesCleared: Int = 0,
+    val chatMessagesCleared: Int = 0
+) {
+    fun toDisplayMessage(): String {
+        val parts = buildList {
+            if (transactionsCleared > 0) add("$transactionsCleared transaction(s)")
+            if (alertsCleared > 0) add("$alertsCleared alert log(s)")
+            if (rulesCleared > 0) add("$rulesCleared rule(s)")
+            if (memoriesCleared > 0) add("$memoriesCleared memory item(s)")
+            if (ignoreRulesCleared > 0) add("$ignoreRulesCleared blocked rule(s)")
+            if (subscriptionsCleared > 0) add("$subscriptionsCleared subscription(s)")
+            if (customCategoriesCleared > 0) add("$customCategoriesCleared custom category(s)")
+            if (chatMessagesCleared > 0) add("$chatMessagesCleared chat message(s)")
+        }
+        return if (parts.isEmpty()) "Selected data was already empty." else "Cleared ${parts.joinToString(", ")}."
     }
 }
 

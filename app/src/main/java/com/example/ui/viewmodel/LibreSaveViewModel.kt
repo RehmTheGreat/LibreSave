@@ -1263,10 +1263,16 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
                 repository.updateChatActionState(message.id, applied = true, dismissed = false)
                 repository.updateChatUndoSnapshot(message.id, execResult.undoSnapshotJson)
                 _syncState.value = SyncBannerState(message = execResult.summary)
-                if (parsed.actionType == "ADD_SUBSCRIPTION" || parsed.actionType == "CANCEL_SUBSCRIPTION") {
+
+                val upperType = parsed.actionType.uppercase()
+                if (upperType == "WORKSPACE_RESET") {
+                    _lastDeletedTransaction.value = null
+                    _importState.value = ImportWizardState()
+                }
+                if (upperType in setOf("SUBSCRIPTIONS", "WORKSPACE_RESET", "BATCH", "ADD_SUBSCRIPTION", "CANCEL_SUBSCRIPTION")) {
                     SubscriptionReminderWorker.runImmediateCheck(app)
                 }
-                if (parsed.actionType == "ADD_TRANSACTION") {
+                if (upperType in setOf("TRANSACTIONS", "SETTINGS", "BATCH", "ADD_TRANSACTION")) {
                     alertIngestion.evaluateMonthlyCapAlert()
                 }
                 maybeAutoBackup()
@@ -1302,6 +1308,47 @@ class LibreSaveViewModel(application: Application) : AndroidViewModel(applicatio
     fun clearChatHistory() {
         stopAgentGeneration()
         viewModelScope.launch { repository.clearChat() }
+    }
+
+    fun resetWorkspace(
+        clearTransactions: Boolean = true,
+        clearAlertLogs: Boolean = true,
+        clearMerchantRules: Boolean = false,
+        clearMemories: Boolean = false,
+        clearIgnoreRules: Boolean = false,
+        clearSubscriptions: Boolean = false,
+        clearCustomCategories: Boolean = false,
+        clearChatHistory: Boolean = false
+    ) {
+        if (!clearTransactions && !clearAlertLogs && !clearMerchantRules &&
+            !clearMemories && !clearIgnoreRules && !clearSubscriptions &&
+            !clearCustomCategories && !clearChatHistory
+        ) return
+
+        viewModelScope.launch {
+            if (clearChatHistory) {
+                stopAgentGeneration()
+            }
+            val summary = repository.resetWorkspace(
+                clearTransactions = clearTransactions,
+                clearAlertLogs = clearAlertLogs,
+                clearMerchantRules = clearMerchantRules,
+                clearMemories = clearMemories,
+                clearIgnoreRules = clearIgnoreRules,
+                clearSubscriptions = clearSubscriptions,
+                clearCustomCategories = clearCustomCategories,
+                clearChatHistory = clearChatHistory
+            )
+            if (clearTransactions) {
+                _lastDeletedTransaction.value = null
+                _importState.value = ImportWizardState()
+            }
+            if (clearSubscriptions) {
+                SubscriptionReminderWorker.runImmediateCheck(app)
+            }
+            _syncState.value = SyncBannerState(message = summary.toDisplayMessage())
+            maybeAutoBackup()
+        }
     }
 
     // --- Settings, Typography, Notifications, Dynamic Model Fetching, 1-Tap Codex Auth & Local Models ---
