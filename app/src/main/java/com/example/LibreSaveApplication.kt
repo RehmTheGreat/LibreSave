@@ -7,6 +7,8 @@ import com.example.ai.FinancialAgentEngine
 import com.example.ai.LocalModelManager
 import com.example.ai.ModelCatalogFetcher
 import com.example.capture.AlertIngestionManager
+import com.example.capture.NotificationProxyManager
+import com.example.capture.ProxyKeepAliveService
 import com.example.data.local.LibreSaveDatabase
 import com.example.data.prefs.AppSettingsRepository
 import com.example.data.repository.LedgerRepository
@@ -35,6 +37,8 @@ class LibreSaveApplication : Application() {
         private set
     lateinit var alertIngestionManager: AlertIngestionManager
         private set
+    lateinit var notificationProxyManager: NotificationProxyManager
+        private set
     lateinit var localModelManager: LocalModelManager
         private set
     lateinit var chatGptOAuthManager: ChatGptOAuthManager
@@ -62,6 +66,7 @@ class LibreSaveApplication : Application() {
             settingsRepository = settingsRepository,
             notificationCenter = notificationCenter
         )
+        notificationProxyManager = NotificationProxyManager(this, settingsRepository)
         localModelManager = LocalModelManager(this, ledgerRepository, notificationCenter)
         chatGptOAuthManager = ChatGptOAuthManager(settingsRepository)
         modelCatalogFetcher = ModelCatalogFetcher(settingsRepository, chatGptOAuthManager)
@@ -81,6 +86,8 @@ class LibreSaveApplication : Application() {
             SubscriptionReminderWorker.scheduleDaily(this@LibreSaveApplication)
             SubscriptionReminderWorker.runImmediateCheck(this@LibreSaveApplication)
         }
+        // Ensure 24/7 notification proxy keepalive starts as soon as the app process exists.
+        ProxyKeepAliveService.start(this)
     }
 }
 
